@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,7 @@ class ChunkRing {
     uint32_t channels = 0;
     int32_t rate = 0;
     uint64_t ns = 0;
+    std::chrono::steady_clock::time_point arrival{};
     float data[kSlotSamples];
   };
 
@@ -57,6 +59,7 @@ class ChunkRing {
     const size_t need = (frames + perSlot - 1) / perSlot;
     const size_t tail = tail_.load(std::memory_order_relaxed);
     if (cap_ - (tail - head_.load(std::memory_order_acquire)) < need) return false;
+    const auto arrival = std::chrono::steady_clock::now();
     size_t done = 0;
     for (size_t i = 0; i < need; i++) {
       Slot& s = slots_[(tail + i) & (cap_ - 1)];
@@ -64,6 +67,7 @@ class ChunkRing {
       s.frames = static_cast<uint32_t>(n);
       s.channels = static_cast<uint32_t>(channels);
       s.rate = rate;
+      s.arrival = arrival;
       s.ns = ns + static_cast<uint64_t>(static_cast<double>(done) / static_cast<double>(rate) * 1e9);
       const T* src = interleaved + done * static_cast<size_t>(channels);
       for (size_t k = 0; k < n * static_cast<size_t>(channels); k++) s.data[k] = ToFloat(src[k]);

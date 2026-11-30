@@ -104,6 +104,15 @@ class AudioDeviceManager {
     return nativeAudio.setEchoCancellation(mode);
   }
 
+  /**
+   * Echo cancellation state for monitoring, or null when the native module has none.
+   * @returns {{built: boolean, enabled: boolean, active: boolean, reason?: string, delayMs?: number, lastError?: string}|null}
+   */
+  getEchoCancellationState() {
+    if (typeof nativeAudio.getEchoCancellationState !== 'function') return null;
+    return nativeAudio.getEchoCancellationState();
+  }
+
   getEchoCancellationStatus() {
     if (typeof nativeAudio.getEchoCancellationStatus !== 'function') return null;
     return nativeAudio.getEchoCancellationStatus();

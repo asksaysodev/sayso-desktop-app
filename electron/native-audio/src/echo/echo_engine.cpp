@@ -13,6 +13,7 @@ struct EchoEngine::Impl {
   sayso_apm* apm = nullptr;
 #endif
   EngineStats stats;
+  int lastError = 0;
 };
 
 EchoEngine::EchoEngine() : impl_(std::make_unique<Impl>()) {}
@@ -43,6 +44,7 @@ bool EchoEngine::Start() {
     impl_->stats.startFailures++;
     return false;
   }
+  impl_->lastError = 0;
   return true;
 #else
   impl_->stats.startFailures++;
@@ -80,7 +82,8 @@ bool EchoEngine::Reset() {
 bool EchoEngine::ProcessReference(const int16_t* frame) {
 #ifdef SAYSO_HAVE_APM
   if (!impl_->apm || !frame) return false;
-  if (sayso_apm_process_reverse(impl_->apm, frame) != 0) {
+  if (const int err = sayso_apm_process_reverse(impl_->apm, frame)) {
+    impl_->lastError = err;
     impl_->stats.errors++;
     return false;
   }
@@ -96,10 +99,12 @@ bool EchoEngine::ProcessCapture(const int16_t* in, int16_t* out) {
   if (!in || !out) return false;
 #ifdef SAYSO_HAVE_APM
   if (impl_->apm) {
-    if (sayso_apm_process_capture(impl_->apm, in, out) == 0) {
+    const int err = sayso_apm_process_capture(impl_->apm, in, out);
+    if (err == 0) {
       impl_->stats.captureFrames++;
       return true;
     }
+    impl_->lastError = err;
     impl_->stats.errors++;
   }
 #endif
@@ -107,6 +112,8 @@ bool EchoEngine::ProcessCapture(const int16_t* in, int16_t* out) {
   impl_->stats.passthroughFrames++;
   return false;
 }
+
+int EchoEngine::lastError() const { return impl_->lastError; }
 
 EngineStats EchoEngine::PollStats() {
 #ifdef SAYSO_HAVE_APM

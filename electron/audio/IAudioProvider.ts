@@ -60,6 +60,22 @@ export interface MicDeviceSnapshot {
   state?: string | null;
 }
 
+/** Returned by getEchoCancellationState (docs/NATIVE_AUDIO_CONTRACT.md). */
+export interface EchoCancellationState {
+  /** The WebRTC engine is compiled in. Absent in older native builds. */
+  built?: boolean;
+  /** Switched on (macOS: setEchoCancellation 'auto' / 'on'). */
+  enabled: boolean;
+  /** Delivering cleaned audio right now; false while the mic passes through (e.g. no call audio). */
+  active: boolean;
+  /** macOS: why it is or isn't cancelling. Only while the echo pipeline runs. */
+  reason?: EchoReason;
+  /** Engine's echo delay estimate, ms. */
+  delayMs?: number;
+  /** Most recent failure since the app started, e.g. "aec_failed reason=process_error code=-11". */
+  lastError?: string;
+}
+
 /** SAYSO-431: snapshot returned by getMicInputDiagnostics. Tap counters cover the current (or last
  *  failed) engine build; `msSinceLast*` on the tap are process-wide. */
 export interface MicInputDiagnostics {
@@ -197,6 +213,8 @@ export interface IAudioProvider {
   getSystemAudioBackend?(): SystemAudioBackend | null;
   setEchoCancellation?(mode: EchoCancellationMode): EchoCancellationSetResult | null;
   getEchoCancellationStatus?(): EchoCancellationStatus | null;
+  /** Monitoring view of the above: cheap, sync, same shape on both platforms. */
+  getEchoCancellationState?(): EchoCancellationState | null;
   getEchoEngineInfo?(): EchoEngineInfo | null;
   getOutputDeviceInfo?(): OutputDeviceInfo | null;
   startOutputDeviceWatcher?(): OutputDeviceInfo | null;

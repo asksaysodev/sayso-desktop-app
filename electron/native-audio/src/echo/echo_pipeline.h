@@ -41,6 +41,8 @@ struct PipelineStats {
   uint64_t deviceChanges = 0;
   uint64_t engineResyncs = 0;
   bool engineAvailable = false;
+  bool engineFailing = false;
+  bool hasDelay = false;
   uint64_t framesOut = 0;
   uint64_t framesNoReference = 0;
   uint64_t refWaitTimeouts = 0;
@@ -76,6 +78,9 @@ class EchoPipeline {
     Setting setting = Setting::kAuto;
     EchoPolicy::Config policy;
     std::function<void(const EchoEvent&)> onEvent;
+    // `aec_*` monitoring events, the vocabulary shared with Windows (docs/NATIVE_AUDIO_CONTRACT.md).
+    // Called from the worker thread, or from Start().
+    std::function<void(const std::string&)> onMonitor;
   };
 
   explicit EchoPipeline(FrameSink sink);

@@ -4649,6 +4649,19 @@ NAN_METHOD(StopOutputDeviceWatcher) {
     info.GetReturnValue().Set(Nan::True());
 }
 
+// The most recent echo-cancellation failure as emitted, for getEchoCancellationState's lastError.
+// Kept for the life of the process; heap-allocated because the worker can outlive static destructors.
+static std::mutex& g_aecLastErrorMutex = *new std::mutex();
+static std::string& g_aecLastError = *new std::string();
+
+static void SaysoEmitAecEvent(const std::string& event) {
+    if (event.rfind("aec_failed", 0) == 0 || event.rfind("aec_engine_unavailable", 0) == 0) {
+        std::lock_guard<std::mutex> lk(g_aecLastErrorMutex);
+        g_aecLastError = event;
+    }
+    EmitLifecycleEvent(event);
+}
+
 static void SaysoEchoOnOutputChanged(const SaysoOutputDevice& d, const std::string& ) {
     if (!g_echoPipe) return;
     g_echoPipe->SetOutputKind(d.kind);
@@ -4664,13 +4677,14 @@ static void SaysoEchoEngage() {
     }
     if (!EchoEngine::IsCompiledIn()) {
         g_echoEngaged.store(false, std::memory_order_release);
-        EmitLifecycleEvent("echo_unavailable reason=engine_not_linked");
+        SaysoEmitAecEvent("aec_engine_unavailable reason=not_built");
         return;
     }
     if (!g_echoPipe) {
         EchoPipeline::Config cfg;
         cfg.setting = want;
         cfg.onEvent = [](const EchoEvent& e) { EmitLifecycleEvent(FormatEvent(e)); };
+        cfg.onMonitor = SaysoEmitAecEvent;
         g_echoPipe = new EchoPipeline(SaysoEchoFrameSink, cfg);
     }
     g_echoPipe->SetSetting(want);
@@ -4684,8 +4698,7 @@ static void SaysoEchoEngage() {
     SaysoAudioPipeDiscardPending(g_micAudioPipe);
     if (!g_echoPipe->Start()) {
         g_echoEngaged.store(false, std::memory_order_release);
-        EmitLifecycleEvent("echo_unavailable reason=pipeline_start_failed");
-        return;
+        return;  // the pipeline reported why
     }
     {
         std::lock_guard<std::mutex> lk(g_outputChangeMutex);
@@ -4694,7 +4707,6 @@ static void SaysoEchoEngage() {
     SaysoOutputDevice watched;
     SaysoDevWatchStart(watched);
     g_echoEngaged.store(true, std::memory_order_release);
-    EmitLifecycleEvent(std::string("echo_engaged setting=") + ToString(want) + " output=" + ToString(haveOut ? out.kind : OutputKind::kUnknown));
 }
 
 static void SaysoEchoDisengage() {
@@ -4706,7 +4718,6 @@ static void SaysoEchoDisengage() {
     }
     if (!g_devWatchUserStarted.load()) SaysoDevWatchStop();
     SaysoAudioPipeDiscardPending(g_micAudioPipe);
-    EmitLifecycleEvent("echo_disengaged");
 }
 
 NAN_METHOD(SetEchoCancellation) {
@@ -4724,7 +4735,10 @@ NAN_METHOD(SetEchoCancellation) {
         info.GetReturnValue().Set(Nan::Null());
         return;
     }
-    g_echoRequested.store((int)want);
+    const Setting before = (Setting)g_echoRequested.exchange((int)want);
+    if ((before == Setting::kOff) != (want == Setting::kOff)) {
+        SaysoEmitAecEvent(want == Setting::kOff ? "aec_switched off" : "aec_switched on");
+    }
     const bool engaged = g_echoEngaged.load(std::memory_order_acquire);
     bool live = false;
     if (engaged && g_echoPipe) {
@@ -4737,6 +4751,35 @@ NAN_METHOD(SetEchoCancellation) {
     Nan::Set(r, Nan::New("appliedLive").ToLocalChecked(), Nan::New<v8::Boolean>(live));
     Nan::Set(r, Nan::New("available").ToLocalChecked(), Nan::New<v8::Boolean>(EchoEngine::IsCompiledIn()));
     info.GetReturnValue().Set(r);
+}
+
+// getEchoCancellationState() -> { built, enabled, active, reason?, delayMs?, lastError? }. Sync, never
+// throws. Same shape as Windows; `reason` (why it is or isn't cancelling) is macOS only.
+NAN_METHOD(GetEchoCancellationState) {
+    using namespace sayso::echo;
+    Local<Object> o = Nan::New<Object>();
+    Nan::Set(o, Nan::New("built").ToLocalChecked(), Nan::New<v8::Boolean>(EchoEngine::IsCompiledIn()));
+    Nan::Set(o, Nan::New("enabled").ToLocalChecked(),
+             Nan::New<v8::Boolean>((Setting)g_echoRequested.load() != Setting::kOff));
+    bool active = false;
+    if (g_echoPipe && g_echoEngaged.load(std::memory_order_acquire)) {
+        const PipelineStats st = g_echoPipe->GetStats();
+        active = st.running && st.processing && st.referenceActive && !st.engineFailing;
+        Nan::Set(o, Nan::New("reason").ToLocalChecked(), Nan::New(ToString(st.reason)).ToLocalChecked());
+        if (st.hasDelay) {
+            Nan::Set(o, Nan::New("delayMs").ToLocalChecked(), Nan::New<Integer>((int)lround(st.apmDelayMs)));
+        }
+    }
+    Nan::Set(o, Nan::New("active").ToLocalChecked(), Nan::New<v8::Boolean>(active));
+    std::string lastError;
+    {
+        std::lock_guard<std::mutex> lk(g_aecLastErrorMutex);
+        lastError = g_aecLastError;
+    }
+    if (!lastError.empty()) {
+        Nan::Set(o, Nan::New("lastError").ToLocalChecked(), Nan::New(lastError).ToLocalChecked());
+    }
+    info.GetReturnValue().Set(o);
 }
 
 NAN_METHOD(GetEchoCancellationStatus) {
@@ -4870,6 +4913,8 @@ NAN_MODULE_INIT(Init) {
              Nan::GetFunction(Nan::New<FunctionTemplate>(GetCaptureTimestampStats)).ToLocalChecked());
     Nan::Set(target, Nan::New("setEchoCancellation").ToLocalChecked(),
              Nan::GetFunction(Nan::New<FunctionTemplate>(SetEchoCancellation)).ToLocalChecked());
+    Nan::Set(target, Nan::New("getEchoCancellationState").ToLocalChecked(),
+             Nan::GetFunction(Nan::New<FunctionTemplate>(GetEchoCancellationState)).ToLocalChecked());
     Nan::Set(target, Nan::New("getEchoCancellationStatus").ToLocalChecked(),
              Nan::GetFunction(Nan::New<FunctionTemplate>(GetEchoCancellationStatus)).ToLocalChecked());
     Nan::Set(target, Nan::New("getEchoEngineInfo").ToLocalChecked(),

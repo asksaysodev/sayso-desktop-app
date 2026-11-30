@@ -45,6 +45,9 @@ class EchoEngine {
 
   EngineStats PollStats();
 
+  // WebRTC error code of the most recent failed Process call; 0 if none since Start.
+  int lastError() const;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

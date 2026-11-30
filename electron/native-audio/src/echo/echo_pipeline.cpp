@@ -7,8 +7,13 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "chunk_ring.h"
@@ -37,6 +42,45 @@ constexpr int64_t kRefHistory = 1024;
 constexpr auto kIdleWait = std::chrono::milliseconds(5);
 constexpr double kSlipRateAlpha = 0.002;
 constexpr int kIngestBatch = 16;
+constexpr auto kStatsEvery = std::chrono::seconds(60);
+constexpr auto kTroubleEvery = std::chrono::seconds(1);
+constexpr int kEngineFailFrames = 100;
+constexpr double kFrameMs = 10.0;
+
+std::string Fmt(const char* format, ...) {
+  char buf[1024];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(buf, sizeof(buf), format, args);
+  va_end(args);
+  return buf;
+}
+
+unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
+
+struct Levels {
+  double mic = 0, clean = 0, ref = 0;
+  uint64_t samples = 0;
+
+  void Add(const int16_t* m, const int16_t* c, const int16_t* r, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+      mic += static_cast<double>(m[i]) * m[i];
+      clean += static_cast<double>(c[i]) * c[i];
+      ref += static_cast<double>(r[i]) * r[i];
+    }
+    samples += n;
+  }
+  void Add(const Levels& o) {
+    mic += o.mic;
+    clean += o.clean;
+    ref += o.ref;
+    samples += o.samples;
+  }
+  double Dbfs(double sumSquares) const {
+    if (samples == 0) return -120.0;
+    return 10.0 * std::log10(sumSquares / static_cast<double>(samples) / (32768.0 * 32768.0) + 1e-12);
+  }
+};
 
 struct Stream {
   StreamResampler rs;
@@ -123,6 +167,21 @@ struct EchoPipeline::Impl {
   uint64_t framesSinceStats = 0;
   long long apmNs = 0;
   double slipRate = 0;
+
+  // Monitoring. Worker thread only, reset in Start().
+  struct Monitor {
+    uint64_t frames = 0, aecFrames = 0, refMissingFrames = 0, headphoneFrames = 0, engineErrors = 0;
+    int failRun = 0;
+    bool noReference = false;
+    uint64_t micDropsReported = 0, refDropsReported = 0;
+    Clock::time_point lastTrouble{}, lastStats{};
+    Levels period, session;
+    double latencySumMs = 0, latencyMaxMs = 0, processSumUs = 0, processMaxUs = 0;
+    std::deque<std::pair<int64_t, Clock::time_point>> arrivals;  // mic stream position -> when it arrived
+  };
+  Monitor mon;
+  std::atomic<bool> engineFailing{false};
+  bool hasDelay = false;  // guarded by statsMu
 
   std::atomic<uint64_t> framesOut{0}, framesNoReference{0}, refWaitTimeouts{0}, resyncs{0}, gapsFilled{0}, slips{0};
   std::atomic<int64_t> netSlipped{0};
@@ -249,11 +308,128 @@ struct EchoPipeline::Impl {
 
   static constexpr int kSampleRate() { return EchoPipeline::kSampleRate; }
 
+  void EmitMonitor(const std::string& event) {
+    if (cfg.onMonitor) cfg.onMonitor(event);
+  }
+
+  void OnEngineStarted(bool ok, const char* reason) {
+    engineAvailable.store(ok, std::memory_order_relaxed);
+    engineFailing.store(false, std::memory_order_relaxed);
+    mon.failRun = 0;
+    if (ok) {
+      EmitMonitor(std::string("aec_engine_ready engine=webrtc_aec3 reason=") + reason);
+    } else {
+      EmitMonitor(EchoEngine::IsCompiledIn() ? "aec_failed reason=engine_create_failed" : "aec_engine_unavailable reason=not_built");
+    }
+  }
+
+  void MonitorDecision(const PolicyDecision& d) {
+    if (d.reason == Reason::kNoReference) {
+      mon.noReference = true;
+      EmitMonitor(ref.haveOffset ? "aec_reference_missing reason=system_audio_stopped"
+                                 : "aec_reference_missing reason=system_audio_not_started");
+    } else if (d.reason == Reason::kActive && mon.noReference) {
+      mon.noReference = false;
+      EmitMonitor("aec_reference_present");
+    } else if (d.reason == Reason::kHeadphones) {
+      EmitMonitor("aec_bypassed reason=headphones");
+    }
+  }
+
+  // A run of failed frames is reported once, and re-armed by the next good one. The engine already
+  // hands the mic through on a failed frame, so this only reports.
+  void MonitorEngineResult(bool ok) {
+    if (ok) {
+      mon.failRun = 0;
+      engineFailing.store(false, std::memory_order_relaxed);
+      return;
+    }
+    mon.engineErrors++;
+    if (++mon.failRun == kEngineFailFrames) {
+      engineFailing.store(true, std::memory_order_relaxed);
+      EmitMonitor(Fmt("aec_failed reason=process_error code=%d", engine.lastError()));
+    }
+  }
+
+  void MonitorLatency(bool process) {
+    const int64_t end = mic.base + static_cast<int64_t>(kFrame);
+    while (mon.arrivals.size() > 1 && mon.arrivals.front().first < end) mon.arrivals.pop_front();
+    if (mon.arrivals.empty()) return;
+    const double waited = std::chrono::duration<double, std::milli>(Clock::now() - mon.arrivals.front().second).count();
+    const double ms = waited + (process ? static_cast<double>(kCaptureLatencySamples) / 16.0 : 0.0);
+    mon.latencySumMs += ms;
+    mon.latencyMaxMs = std::max(mon.latencyMaxMs, ms);
+  }
+
+  void ReportQueueDrops(bool force) {
+    const uint64_t micDrops = micDropped.load(std::memory_order_relaxed);
+    const uint64_t refDrops = refDropped.load(std::memory_order_relaxed);
+    if (micDrops == mon.micDropsReported && refDrops == mon.refDropsReported) return;
+    const auto now = Clock::now();
+    if (!force && now - mon.lastTrouble < kTroubleEvery) return;
+    mon.lastTrouble = now;
+    if (micDrops != mon.micDropsReported) {
+      EmitMonitor(Fmt("aec_queue_full path=mic packets=%llu total=%llu", U(micDrops - mon.micDropsReported), U(micDrops)));
+      mon.micDropsReported = micDrops;
+    }
+    if (refDrops != mon.refDropsReported) {
+      EmitMonitor(Fmt("aec_queue_full path=system packets=%llu total=%llu", U(refDrops - mon.refDropsReported), U(refDrops)));
+      mon.refDropsReported = refDrops;
+    }
+  }
+
+  const char* Mode() const {
+    if (engineFailing.load(std::memory_order_relaxed)) return "passthrough_failed";
+    switch (curReason) {
+      case Reason::kActive: return haveDecision ? "aec" : "passthrough";
+      case Reason::kDisabled: return haveDecision ? "passthrough_off" : "passthrough";
+      case Reason::kHeadphones: return "passthrough_headphones";
+      case Reason::kEngineUnavailable: return "passthrough_no_engine";
+      case Reason::kNoReference: return "passthrough_no_reference";
+    }
+    return "passthrough";
+  }
+
+  // Counters are totals for this mic session. Levels cover the period since the last aec_stats, or
+  // the whole session for aec_stopped, and only frames that were echo-cancelled.
+  void EmitStats(const char* kind, bool sessionEnd) {
+    if (!cfg.onMonitor) return;
+    const EngineStats es = engine.PollStats();
+    mon.session.Add(mon.period);
+    const Levels lv = sessionEnd ? mon.session : mon.period;
+    mon.period = Levels();
+    const double micDb = lv.Dbfs(lv.mic), cleanDb = lv.Dbfs(lv.clean);
+    const double n = mon.frames > 0 ? static_cast<double>(mon.frames) : 1.0;
+    std::string line = Fmt("%s mode=%s capture_frames=%llu aec_frames=%llu passthrough_frames=%llu ref_missing_ms=%llu "
+                           "headphones_ms=%llu engine_errors=%llu resets=%llu resyncs=%llu mic_dropped=%llu system_dropped=%llu "
+                           "concurrent_dropped=%llu delay_ms=%d",
+                           kind, Mode(), U(mon.frames), U(mon.aecFrames), U(mon.frames - mon.aecFrames),
+                           U(mon.refMissingFrames * 10), U(mon.headphoneFrames * 10), U(mon.engineErrors),
+                           U(engineResyncs.load(std::memory_order_relaxed)), U(resyncs.load(std::memory_order_relaxed)),
+                           U(micDropped.load(std::memory_order_relaxed)), U(refDropped.load(std::memory_order_relaxed)),
+                           U(concurrentDropped.load(std::memory_order_relaxed)),
+                           es.hasDelay ? static_cast<int>(std::lround(es.delayMs)) : -1);
+    if (es.hasErle) line += Fmt(" erle_db=%.1f", es.erleDb);
+    if (lv.samples > 0) {
+      line += Fmt(" mic_dbfs=%.1f clean_dbfs=%.1f ref_dbfs=%.1f reduction_db=%.1f", micDb, cleanDb, lv.Dbfs(lv.ref), micDb - cleanDb);
+    }
+    line += Fmt(" latency_ms_avg=%.1f latency_ms_max=%.1f ref_late_frames=%llu process_us_avg=%.0f process_us_max=%.0f enabled=%d",
+                mon.latencySumMs / n, mon.latencyMaxMs, U(refWaitTimeouts.load(std::memory_order_relaxed)), mon.processSumUs / n,
+                mon.processMaxUs, setting.load(std::memory_order_relaxed) != Setting::kOff ? 1 : 0);
+    EmitMonitor(line);
+  }
+
   void DrainRing(ChunkRing& ring, Stream& s, bool isMic) {
     for (int n = 0; n < kIngestBatch; n++) {
       const ChunkRing::Slot* slot = ring.Front();
       if (!slot) return;
+      const Clock::time_point arrival = slot->arrival;
+      const int64_t before = s.total();
       Ingest(s, *slot, isMic);
+      if (isMic) {
+        if (s.total() < before) mon.arrivals.clear();  // the stream restarted from zero
+        mon.arrivals.emplace_back(s.total(), arrival);
+      }
       ring.Pop();
     }
   }
@@ -268,7 +444,9 @@ struct EchoPipeline::Impl {
     if (haveDecision && d.process == curProcess && d.reason == curReason) return;
     const bool entering = d.process && !(haveDecision && curProcess);
     if (entering) {
-      if (haveDecision) engine.Reset();
+      const bool restarted = haveDecision;
+      const bool ok = restarted ? engine.Reset() : engine.running();
+      OnEngineStarted(ok, restarted ? (curReason == Reason::kNoReference ? "reference_returned" : "policy_changed") : "started");
       aligner.Reset();
       waiting = false;
       skipWait = false;
@@ -276,6 +454,7 @@ struct EchoPipeline::Impl {
     haveDecision = true;
     curProcess = d.process;
     curReason = d.reason;
+    MonitorDecision(d);
     transitions.fetch_add(1, std::memory_order_relaxed);
     pubProcessing.store(d.process, std::memory_order_relaxed);
     pubReason.store(d.reason, std::memory_order_relaxed);
@@ -290,7 +469,7 @@ struct EchoPipeline::Impl {
   }
 
   void ApplyResync(const char* cause) {
-    if (engine.running()) engine.Reset();
+    if (engine.running()) OnEngineStarted(engine.Reset(), cause);
     aligner.Reset();
     waiting = false;
     skipWait = false;
@@ -407,13 +586,26 @@ struct EchoPipeline::Impl {
         int16_t refS16[kFrame];
         for (size_t i = 0; i < kFrame; i++) refS16[i] = FloatToS16(refFrame[i]);
         const long long t0 = ThreadCpuNs();
-        engine.ProcessReference(refS16);
-        engine.ProcessCapture(micS16, outS16);
-        apmNs += ThreadCpuNs() - t0;
+        const bool refOk = engine.ProcessReference(refS16);
+        const bool ok = engine.ProcessCapture(micS16, outS16) && refOk;
+        const long long spentNs = ThreadCpuNs() - t0;
+        apmNs += spentNs;
+        mon.processSumUs += static_cast<double>(spentNs) / 1e3;
+        mon.processMaxUs = std::max(mon.processMaxUs, static_cast<double>(spentNs) / 1e3);
+        MonitorEngineResult(ok);
+        if (ok && !refMissing) {
+          mon.aecFrames++;
+          mon.period.Add(micS16, outS16, refS16, kFrame);
+        }
+        if (refMissing) mon.refMissingFrames++;
         if (refMissing) framesNoReference.fetch_add(1, std::memory_order_relaxed);
       } else {
         std::copy(micS16, micS16 + kFrame, outS16);
+        if (decision.reason == Reason::kNoReference) mon.refMissingFrames++;
+        if (decision.reason == Reason::kHeadphones) mon.headphoneFrames++;
       }
+      mon.frames++;
+      MonitorLatency(process);
 
       double stampNs = micFrameNs - (process ? static_cast<double>(kCaptureLatencySamples) * kSampleNs : 0.0);
       if (stampNs < 0) stampNs = 0;
@@ -438,6 +630,7 @@ struct EchoPipeline::Impl {
     pubRefBufferedMs.store(static_cast<double>(ref.available()) / 16.0, std::memory_order_relaxed);
     offsetMs = (mic.haveOffset && ref.haveOffset) ? (mic.offsetNs - ref.offsetNs) / 1e6 : 0;
     erleDb = es.hasErle ? es.erleDb : 0;
+    hasDelay = es.hasDelay;
     apmDelayMs = es.hasDelay ? es.delayMs : 0;
     driftPpm = slipRate * 1e6;
     apmCpuPct = frames > 0 ? static_cast<double>(apmNs) / (static_cast<double>(frames) * 10e6) * 100.0 : 0;
@@ -453,7 +646,15 @@ struct EchoPipeline::Impl {
       DrainRing(refRing, ref, false);
       DrainRing(micRing, mic, true);
       ProcessFrames();
+      ReportQueueDrops(false);
+      const auto now = Clock::now();
+      if (now - mon.lastStats >= kStatsEvery) {
+        mon.lastStats = now;
+        EmitStats("aec_stats", false);
+      }
     }
+    ReportQueueDrops(true);
+    EmitStats("aec_stopped", true);
   }
 };
 
@@ -464,7 +665,11 @@ EchoPipeline::~EchoPipeline() { Stop(); }
 bool EchoPipeline::Start() {
   Impl& d = *impl_;
   if (d.running.load()) return true;
-  d.engineAvailable.store(d.engine.Start());
+  d.mon = Impl::Monitor();
+  d.mon.lastStats = Clock::now();
+  d.engineFailing.store(false);
+  const bool engineOk = d.engine.Start();
+  d.engineAvailable.store(engineOk);
   d.mic = Stream();
   d.ref = Stream();
   d.aligner.Reset();
@@ -495,7 +700,11 @@ bool EchoPipeline::Start() {
   {
     std::lock_guard<std::mutex> lk(d.statsMu);
     d.offsetMs = d.erleDb = d.apmDelayMs = d.apmCpuPct = d.driftPpm = 0;
+    d.hasDelay = false;
   }
+  d.EmitMonitor(Fmt("aec_started rate=%d frame_ms=%d setting=%s output=%s", kSampleRate, static_cast<int>(kFrameMs),
+                    ToString(d.setting.load()), ToString(d.output.load())));
+  if (!engineOk) d.OnEngineStarted(false, "started");
   d.running.store(true, std::memory_order_release);
   d.worker = std::thread([this] { impl_->Run(); });
   return true;
@@ -508,6 +717,8 @@ void EchoPipeline::Stop() {
   if (d.worker.joinable()) d.worker.join();
   d.engine.Stop();
   d.engineAvailable.store(false);
+  d.engineFailing.store(false);
+  d.pubProcessing.store(false);
   d.micRing.Clear();
   d.refRing.Clear();
 }
@@ -543,6 +754,7 @@ PipelineStats EchoPipeline::GetStats() const {
   s.engineResyncs = d.engineResyncs.load();
   s.refBufferedMs = d.pubRefBufferedMs.load();
   s.engineAvailable = d.engineAvailable.load();
+  s.engineFailing = d.engineFailing.load();
   s.framesOut = d.framesOut.load();
   s.framesNoReference = d.framesNoReference.load();
   s.refWaitTimeouts = d.refWaitTimeouts.load();
@@ -559,6 +771,7 @@ PipelineStats EchoPipeline::GetStats() const {
   s.offsetMs = d.offsetMs;
   s.erleDb = d.erleDb;
   s.apmDelayMs = d.apmDelayMs;
+  s.hasDelay = d.hasDelay;
   s.apmCpuPct = d.apmCpuPct;
   s.driftPpm = d.driftPpm;
   return s;
