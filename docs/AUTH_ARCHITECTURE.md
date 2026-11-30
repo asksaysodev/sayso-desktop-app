@@ -197,7 +197,7 @@ The single source of truth for auth in the main process. ~350 lines.
 
 **Public API:**
 - `init(): Promise<void>` — call once at app startup. Loads the encrypted refresh token from disk, exchanges it for a fresh access token, schedules the next proactive refresh. Silent: if there's no stored token or the exchange fails, the user is left signed out.
-- `signIn(email, password): Promise<SignInResult>` — POSTs to `/auth/v1/token?grant_type=password`. Checks for verified TOTP factors via `/auth/v1/user`. Returns `{ success: true, mfaRequired: true, mfaFactors }` if MFA is enrolled and the token is at AAL1, otherwise `{ success: true }`.
+- `signIn(email, password): Promise<SignInResult>` — POSTs to `/auth/v1/token?grant_type=password`. Checks for verified TOTP factors via `/auth/v1/user`. Returns `{ success: true, mfaRequired: true, mfaFactors }` if MFA is enrolled and the token is at AAL1, otherwise `{ success: true }`. **Fails closed (SAYSO-602):** if the factor lookup errors or times out, the sign-in fails — nothing is persisted, no `signed-in` is emitted, the in-memory aal1 tokens are cleared, and it returns `{ success: false, error: "Couldn't reach Sayso. Check your connection and try again." }`. The same friendly message replaces the raw error for any network-class failure (`AuthError` kind `network` or a transient upstream status) in `signIn` and `verifyMFA`, including the password grant; real auth errors (invalid credentials, wrong MFA code) keep Supabase's message.
 - `verifyMFA(factorId, code): Promise<{ success, error? }>` — challenge → verify against Supabase. On success, replaces the AAL1 token pair with the new AAL2 pair and persists the new refresh token.
 - `signOut(): Promise<void>` — fire-and-forget POST to `/auth/v1/logout`, then clear in-memory state and the on-disk token. Local sign-out does not wait for the network call.
 - `getAccessToken(): Promise<string | null>` — the IPC entry point for renderers. Refreshes if the token is within 60s of expiry, otherwise returns the cached token. All concurrent callers share one in-flight refresh.
@@ -205,6 +205,10 @@ The single source of truth for auth in the main process. ~350 lines.
 
 **Events:**
 - `signed-in`, `signed-out`, `token-refreshed`, `session-expired` — main listens to these and broadcasts to all windows + updates global vars + re-points the WebSockets.
+
+**HTTP (`_request`, behind `_post` / `_get`):**
+- Every Supabase Auth request carries `AbortSignal.timeout(15_000)`, covering connect, headers and body. Before SAYSO-600 a refresh whose `200` body stalled hung for undici's default 300s `bodyTimeout`, holding `refreshPromise` (and every `auth:get-token` caller) the whole time.
+- Any failure before a parsed success body — `fetch()` throwing, the timeout firing, the body stream dying mid-read (`TypeError: terminated`), malformed JSON on a 2xx — becomes `AuthError('network')`: kept out of Sentry, session preserved, retry backoff scheduled. Only an error status the server actually returned can end the session (`invalid_grant` and friends).
 
 **Persistence:**
 - The refresh token is the only thing persisted, and it goes through `safeStorage` (OS keychain — Keychain on macOS, DPAPI on Windows, libsecret on Linux). Implemented in `electron/utils/tokenStore.ts`. On macOS the keychain item is **`Sayso Safe Storage`**, named from the production app name set in `main.ts` (SAYSO-272).
@@ -486,7 +490,7 @@ These files used to call `supabase.auth.getSession()` to extract a JWT; they now
 | `src/coachWindow/services/audioUploadService.ts` | Uploads recorded audio files via IPC to main; passes the JWT through. |
 | `src/coachWindow/hooks/useAudioUpload.tsx` | Same as above but as a React hook. |
 | `src/coachWindow/hooks/useCue.tsx` | Same as `cueService.ts` but as a hook. |
-| `src/trayMenu/TrayMenuApp.tsx` | Invokes `auth:open-web-app` when the user clicks "My Account"; main does the rest. Main fetches a single-use token from `POST /auth/desktop-handoff` and opens `app.asksayso.com/#token_hash=...`. It no longer sends `access_token`: the web app cannot build a session from one without a refresh token, and supabase-js reads such a hash as a failed implicit-grant callback and clears the browser existing session (SAYSO-433). Living in main keeps the token out of the renderer and means the live session is read at request time, so a sign-out mid-flight cannot open a signed-in browser. The server returns `token_hash: null` while a password reset is pending, since the two share one Supabase token slot, and the page then opens at the login screen; that window ends as soon as the reset link is verified, not an hour later. An account with MFA enrolled lands on `/mfa-verify` first, because a redeemed magic-link session is AAL1. |
+| `src/trayMenu/TrayMenuApp.tsx` | Invokes `auth:open-web-app` when the user clicks "My Account"; main does the rest. Main fetches a single-use token from `POST /auth/desktop-handoff` and opens `app.asksayso.com/#token_hash=...`. The coach window's paused and inactive subscription banners call it with page `'subscription'`, which main maps to `/subscription#token_hash=...` (SAYSO-547). It no longer sends `access_token`: the web app cannot build a session from one without a refresh token, and supabase-js reads such a hash as a failed implicit-grant callback and clears the browser existing session (SAYSO-433). Living in main keeps the token out of the renderer and means the live session is read at request time, so a sign-out mid-flight cannot open a signed-in browser. The server returns `token_hash: null` while a password reset is pending, since the two share one Supabase token slot, and the page then opens at the login screen; that window ends as soon as the reset link is verified, not an hour later. An account with MFA enrolled lands on `/mfa-verify` first, because a redeemed magic-link session is AAL1. |
 | `src/splashWindow/LogoutGate.tsx` | Triggers sign-out when the splash is reopened with `?logout=true`; now goes through IPC. |
 | `src/components/AuthGuard.tsx` | Used to call `getAAL()` (which needed a Supabase SDK session); now reads `mfaRequired` from `AuthContext`. |
 | `src/splashWindow/routes/Login/hooks/useLoginForm.tsx` | Used to call `getAAL()` post-signIn; now infers MFA-needed from `signIn()`'s return value (`user: null` ⇒ MFA pending). |
@@ -507,6 +511,9 @@ The Supabase JS SDK leftovers listed here as "dead but not deleted" are now gone
 
 The SDK is no longer imported for runtime auth anywhere — the only remaining
 reference is a `import type { Factor }` in `src/context/AuthContext.tsx`.
+
+`electron/utils/authTokens.ts` (`refreshAuthTokens`), orphaned since its last
+import went in May 2026, was deleted with SAYSO-600.
 
 ### Touched but otherwise unchanged
 

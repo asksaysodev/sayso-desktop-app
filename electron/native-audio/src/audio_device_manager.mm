@@ -16,6 +16,7 @@
 #include <deque>
 #include <dispatch/dispatch.h>
 #include <algorithm>
+#include <deque>
 #include <atomic>
 #include <mutex>
 #include <cstdlib>
@@ -56,11 +57,11 @@ static double g_actualStartMs = 0.0;
 static bool g_streamingOnly = false;
 
 // Global streaming callback for real-time audio chunks
+// (chunks reach it through g_sckAudioPipe, below)
 static Nan::Persistent<v8::Function> g_streamingCallback;
 
-// Separate callback for microphone audio
+// Separate callback for microphone audio (chunks reach it through g_micAudioPipe)
 static Nan::Persistent<v8::Function> g_micStreamingCallback;
-static uv_async_t* g_micStreamingAsyncHandle = nullptr;
 
 // Native→JS lifecycle diagnostics channel (SAYSO-355; also the transport for SAYSO-353's mic
 // route events). Deliberately NOT the handle->data pattern: producers append strings to a
@@ -139,7 +140,7 @@ static std::atomic<bool> g_micEngineRunning{false}; // started by us, not yet to
 static std::atomic<uint64_t> g_micTapCallbacks{0};
 static std::atomic<uint64_t> g_micTapDelivered{0};
 static std::atomic<uint64_t> g_micTapDroppedNoHandle{0};
-static std::atomic<uint64_t> g_micTapDroppedNoCallback{0};
+static std::atomic<uint64_t> g_micTapDroppedNoCallback{0};   // retired (SAYSO-430): folded into NoHandle, always 0
 static std::atomic<uint64_t> g_micTapDroppedEmpty{0};
 static std::atomic<uint64_t> g_micTapDroppedLayout{0};
 static std::atomic<uint64_t> g_micTapDroppedUnsupported{0};
@@ -230,204 +231,191 @@ static void SaysoEchoPushReference(const std::vector<char>& bytes, double sample
     }
 }
 
-struct SysAudioChunk {
-    std::vector<char> data;
-    double sampleRate = 0;
-    int channels = 0;
-    int bitDepth = 0;
-    bool isFloat = false;
-    uint64_t hostNs = 0;
+// Native→JS audio chunk channel, one per stream (SCK prospect audio, mic tap). Audio threads post
+// chunks; the JS thread drains them and owns the handle's lifetime. Before SAYSO-430 each stream had
+// a bare uv_async_t* plus a single ->data slot, unguarded: JS cleared the callback (nulling and
+// uv_close'ing the handle) while an audio thread sat between its null check and its write, and the
+// write went through a null or freed handle (SAYSO-APP-82's SCStream shape, reproduced 10-27 with a
+// few Cue resets; the mic copy was SAYSO-362). A second unconsumed chunk also overwrote the first.
+// Now: the handle is only touched under the pipe's mutex, chunks queue instead of overwriting, and
+// audio threads never read V8 state — a non-null handle is the "callback is set" signal.
+struct SaysoAudioPipe {
+    explicit SaysoAudioPipe(const char* pipeName) : name(pipeName) {}
+    const char* const name;               // lifecycle-event label ("system" / "mic")
+    std::mutex mutex;                     // never held across a JS call
+    uv_async_t* handle = nullptr;         // non-null ⟺ a JS callback is set
+    std::deque<StreamingData*> pending;
+    bool overflowLogged = false;          // one log per stall, re-armed by the next drain
+    // Per-open-period counters, reported and reset on close. `dropped` is written under `mutex` by
+    // audio threads; `delivered` only by the drain, on the JS thread — the same thread that reads it.
+    uint64_t dropped = 0;
+    uint64_t delivered = 0;
 };
+// Heap-allocated and never freed: the tap / SCK threads can still be posting while exit() runs
+// static destructors, and a destroyed mutex there is a crash on quit.
+static SaysoAudioPipe& g_sckAudioPipe = *new SaysoAudioPipe("system");
+static SaysoAudioPipe& g_micAudioPipe = *new SaysoAudioPipe("mic");
 
-static const size_t kSysSinkMaxQueued = 256;
-static std::mutex g_sysSinkMutex;
-static std::deque<SysAudioChunk> g_sysSinkQueue;
-static uv_async_t* g_sysSinkAsyncHandle = nullptr;
-static std::atomic<bool> g_sysSinkAccepting{false};
-static std::atomic<uint64_t> g_sysSinkDropped{0};
-static std::atomic<uint64_t> g_sysSinkDelivered{0};
+static void EmitLifecycleEvent(const std::string& message);
+// ~5s of mic or SCK audio; only reached if the JS thread stalls. Oldest chunks go first.
+static const size_t kSaysoAudioPipeMaxPending = 256;
 
-static void SysSinkClear() {
-    std::lock_guard<std::mutex> lk(g_sysSinkMutex);
-    g_sysSinkQueue.clear();
+// Any thread. Takes ownership of `data`. Returns false (data freed) when no callback is set.
+static bool SaysoAudioPipePost(SaysoAudioPipe& pipe, StreamingData* data,
+                               size_t maxPending = kSaysoAudioPipeMaxPending) {
+    std::lock_guard<std::mutex> lk(pipe.mutex);
+    if (!pipe.handle) {
+        delete data;
+        return false;
+    }
+    if (pipe.pending.size() >= maxPending) {
+        if (!pipe.overflowLogged) {
+            pipe.overflowLogged = true;
+            NSLog(@"⚠️ [NATIVE] audio pipe full (%zu chunks) — JS thread stalled, dropping oldest audio",
+                  maxPending);
+        }
+        delete pipe.pending.front();
+        pipe.pending.pop_front();
+        pipe.dropped++;
+    }
+    pipe.pending.push_back(data);
+    uv_async_send(pipe.handle);
+    return true;
 }
 
-static void SysSinkEnqueue(std::vector<char>&& bytes, double sampleRate, int channels, int bitDepth, bool isFloat,
-                           uint64_t hostNs, bool stampMeasured) {
-    SaysoEchoPushReference(bytes, sampleRate, channels, bitDepth, isFloat, hostNs);
-    if (!g_sysSinkAccepting.load(std::memory_order_acquire) || !g_sysSinkAsyncHandle || bytes.empty()) {
+// Any thread.
+static bool SaysoAudioPipeIsOpen(SaysoAudioPipe& pipe) {
+    std::lock_guard<std::mutex> lk(pipe.mutex);
+    return pipe.handle != nullptr;
+}
+
+// Any thread. Drops queued chunks, leaves the pipe open.
+static void SaysoAudioPipeDiscardPending(SaysoAudioPipe& pipe) {
+    std::deque<StreamingData*> discarded;
+    {
+        std::lock_guard<std::mutex> lk(pipe.mutex);
+        discarded.swap(pipe.pending);
+    }
+    for (StreamingData* d : discarded) {
+        delete d;
+    }
+}
+
+// The echo canceller needs system audio as its reference even while no JS callback is set.
+static bool SaysoSystemAudioWanted() {
+    return g_echoEngaged.load(std::memory_order_acquire) || SaysoAudioPipeIsOpen(g_sckAudioPipe);
+}
+
+// Both system-audio backends. Takes ownership of `data`, whose hostTimeNs must be set.
+static void SaysoPostSystemAudio(StreamingData* data, bool stampMeasured) {
+    SaysoEchoPushReference(data->audioData, data->sampleRate, data->channels, data->bitDepth, data->isFloat, data->hostTimeNs);
+    if (data->audioData.empty() || !SaysoAudioPipeIsOpen(g_sckAudioPipe)) {
+        delete data;
         return;
     }
-    if (channels > 0 && bitDepth >= 8) {
-        g_sysStamps.Observe(hostNs, bytes.size() / ((size_t)channels * (size_t)(bitDepth / 8)), sampleRate,
-                            stampMeasured, SaysoHostNowNs());
+    if (data->channels > 0 && data->bitDepth >= 8) {
+        g_sysStamps.Observe(data->hostTimeNs, data->audioData.size() / ((size_t)data->channels * (size_t)(data->bitDepth / 8)),
+                            data->sampleRate, stampMeasured, SaysoHostNowNs());
     }
+    SaysoAudioPipePost(g_sckAudioPipe, data);
+}
+
+// JS thread only. The handle is published only once initialized.
+static void SaysoAudioPipeOpen(SaysoAudioPipe& pipe, uv_async_cb cb) {
+    std::lock_guard<std::mutex> lk(pipe.mutex);
+    if (pipe.handle) {
+        // A new callback replaces the old one: chunks queued for the old one are not its audio.
+        for (StreamingData* d : pipe.pending) {
+            delete d;
+        }
+        pipe.pending.clear();
+        return;
+    }
+    uv_async_t* h = new uv_async_t();
+    if (uv_async_init(uv_default_loop(), h, cb) != 0) {
+        delete h;
+        EmitLifecycleEvent(std::string("audio_pipe_open_failed pipe=") + pipe.name);
+        return;
+    }
+    // An open pipe must never be what keeps the event loop alive at quit.
+    uv_unref(reinterpret_cast<uv_handle_t*>(h));
+    pipe.handle = h;
+    pipe.dropped = 0;
+    pipe.delivered = 0;
+}
+
+// JS thread only. Once the handle is detached under the lock no audio thread can reach it, so it
+// can be closed outside the lock. Undelivered chunks are dropped.
+static void SaysoAudioPipeClose(SaysoAudioPipe& pipe) {
+    uv_async_t* h;
+    std::deque<StreamingData*> dropped;
+    uint64_t overflowDropped = 0;
     {
-        std::lock_guard<std::mutex> lk(g_sysSinkMutex);
-        if (g_sysSinkQueue.size() >= kSysSinkMaxQueued) {
-            g_sysSinkQueue.pop_front();
-            uint64_t dropped = g_sysSinkDropped.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (dropped == 1 || dropped % 100 == 0) {
-                NSLog(@"⚠️ [NATIVE] System audio sink overflow — JS not draining; dropped=%llu", (unsigned long long)dropped);
+        std::lock_guard<std::mutex> lk(pipe.mutex);
+        h = pipe.handle;
+        pipe.handle = nullptr;
+        dropped.swap(pipe.pending);
+        overflowDropped = pipe.dropped;
+        pipe.dropped = 0;
+    }
+    for (StreamingData* d : dropped) {
+        delete d;
+    }
+    if (h) {
+        EmitLifecycleEvent(std::string("audio_pipe_closed pipe=") + pipe.name +
+                           " delivered=" + std::to_string(pipe.delivered) +
+                           " overflow_dropped=" + std::to_string(overflowDropped) +
+                           " undelivered_at_close=" + std::to_string(dropped.size()));
+        pipe.delivered = 0;
+        uv_close((uv_handle_t*)h, [](uv_handle_t* handle) {
+            delete reinterpret_cast<uv_async_t*>(handle);
+        });
+    }
+}
+
+// JS thread. Swap-then-invoke, like the lifecycle queue: usually one chunk, more after a stall. The
+// callback may clear or replace itself mid-drain, so it is re-checked per chunk.
+static void SaysoAudioPipeDrain(SaysoAudioPipe& pipe, Nan::Persistent<v8::Function>& callback, bool withGainDb) {
+    std::deque<StreamingData*> chunks;
+    {
+        std::lock_guard<std::mutex> lk(pipe.mutex);
+        chunks.swap(pipe.pending);
+        pipe.overflowLogged = false;
+    }
+    Nan::HandleScope scope;
+    for (StreamingData* data : chunks) {
+        if (!callback.IsEmpty()) {
+            Local<Object> buffer = Nan::CopyBuffer(data->audioData.data(), data->audioData.size()).ToLocalChecked();
+            Local<Object> format = Nan::New<Object>();
+            Nan::Set(format, Nan::New("sampleRate").ToLocalChecked(), Nan::New<Number>(data->sampleRate));
+            Nan::Set(format, Nan::New("channels").ToLocalChecked(), Nan::New<Integer>(data->channels));
+            Nan::Set(format, Nan::New("bitDepth").ToLocalChecked(), Nan::New<Integer>(data->bitDepth));
+            Nan::Set(format, Nan::New("isFloat").ToLocalChecked(), Nan::New<v8::Boolean>(data->isFloat));
+            Nan::Set(format, Nan::New("hostTimeMs").ToLocalChecked(), Nan::New<Number>((double)data->hostTimeNs / 1e6));
+            if (withGainDb) {
+                Nan::Set(format, Nan::New("gainDb").ToLocalChecked(), Nan::New<Number>(data->gainDb));
             }
+            Local<Function> fn = Nan::New(callback);
+            Local<Value> argv[2] = {buffer, format};
+            // A throw must not stay pending across the next chunk's call: report it like any
+            // uncaught exception and carry on with the batch.
+            Nan::TryCatch tc;
+            Nan::Call(fn, Nan::GetCurrentContext()->Global(), 2, argv);
+            if (tc.HasCaught()) {
+                Nan::FatalException(tc);
+            }
+            pipe.delivered++;
         }
-        SysAudioChunk chunk;
-        chunk.data = std::move(bytes);
-        chunk.sampleRate = sampleRate;
-        chunk.channels = channels;
-        chunk.bitDepth = bitDepth;
-        chunk.isFloat = isFloat;
-        chunk.hostNs = hostNs;
-        g_sysSinkQueue.push_back(std::move(chunk));
-    }
-    uv_async_send(g_sysSinkAsyncHandle);
-}
-
-static void SysSinkDrainCallback(uv_async_t* ) {
-    std::deque<SysAudioChunk> batch;
-    {
-        std::lock_guard<std::mutex> lk(g_sysSinkMutex);
-        batch.swap(g_sysSinkQueue);
-    }
-    if (batch.empty()) {
-        return;
-    }
-
-    Nan::HandleScope scope;
-    for (SysAudioChunk& chunk : batch) {
-        if (g_streamingCallback.IsEmpty()) {
-            return;
-        }
-        Local<Object> buffer = Nan::CopyBuffer(chunk.data.data(), chunk.data.size()).ToLocalChecked();
-
-        Local<Object> format = Nan::New<Object>();
-        Nan::Set(format, Nan::New("sampleRate").ToLocalChecked(), Nan::New<Number>(chunk.sampleRate));
-        Nan::Set(format, Nan::New("channels").ToLocalChecked(), Nan::New<Integer>(chunk.channels));
-        Nan::Set(format, Nan::New("bitDepth").ToLocalChecked(), Nan::New<Integer>(chunk.bitDepth));
-        Nan::Set(format, Nan::New("isFloat").ToLocalChecked(), Nan::New<v8::Boolean>(chunk.isFloat));
-        Nan::Set(format, Nan::New("hostTimeMs").ToLocalChecked(), Nan::New<Number>((double)chunk.hostNs / 1e6));
-
-        Local<Function> callback = Nan::New(g_streamingCallback);
-        Local<Value> argv[2] = {buffer, format};
-        Nan::Call(callback, Nan::GetCurrentContext()->Global(), 2, argv);
-        g_sysSinkDelivered.fetch_add(1, std::memory_order_relaxed);
+        delete data;
     }
 }
 
-struct MicOutChunk {
-    std::vector<char> data;
-    double sampleRate = 0;
-    int channels = 0;
-    int bitDepth = 0;
-    bool isFloat = false;
-    float gainDb = 0;
-    uint64_t hostNs = 0;
-};
-
-static const size_t kMicSinkMaxQueued = 512;
-static std::mutex g_micSinkMutex;
-static std::deque<MicOutChunk> g_micSinkQueue;
-static uv_async_t* g_micSinkAsyncHandle = nullptr;
-static std::atomic<bool> g_micSinkAccepting{false};
-static std::atomic<uint64_t> g_micSinkDropped{0};
-static std::atomic<uint64_t> g_micSinkDelivered{0};
-
-static void MicSinkClear() {
-    std::lock_guard<std::mutex> lk(g_micSinkMutex);
-    g_micSinkQueue.clear();
+static void StreamingAsyncCallback(uv_async_t* /*handle*/) {
+    SaysoAudioPipeDrain(g_sckAudioPipe, g_streamingCallback, false);
 }
 
-static void MicSinkEnqueue(MicOutChunk&& chunk) {
-    if (!g_micSinkAccepting.load(std::memory_order_acquire) || !g_micSinkAsyncHandle || chunk.data.empty()) return;
-    {
-        std::lock_guard<std::mutex> lk(g_micSinkMutex);
-        if (g_micSinkQueue.size() >= kMicSinkMaxQueued) {
-            g_micSinkQueue.pop_front();
-            g_micSinkDropped.fetch_add(1, std::memory_order_relaxed);
-        }
-        g_micSinkQueue.push_back(std::move(chunk));
-    }
-    uv_async_send(g_micSinkAsyncHandle);
-}
-
-static void MicSinkDrainCallback(uv_async_t* ) {
-    std::deque<MicOutChunk> batch;
-    {
-        std::lock_guard<std::mutex> lk(g_micSinkMutex);
-        batch.swap(g_micSinkQueue);
-    }
-    if (batch.empty()) return;
-    Nan::HandleScope scope;
-    size_t i = 0;
-    while (i < batch.size()) {
-        Nan::Persistent<v8::Function>& target = g_micStreamingCallback;
-        if (target.IsEmpty()) return;
-        size_t j = i + 1, bytes = batch[i].data.size();
-        while (j < batch.size() && batch[j].sampleRate == batch[i].sampleRate &&
-               batch[j].channels == batch[i].channels && batch[j].bitDepth == batch[i].bitDepth &&
-               batch[j].isFloat == batch[i].isFloat) {
-            bytes += batch[j].data.size();
-            j++;
-        }
-        std::vector<char> merged;
-        merged.reserve(bytes);
-        for (size_t k = i; k < j; k++) merged.insert(merged.end(), batch[k].data.begin(), batch[k].data.end());
-        Local<Object> buffer = Nan::CopyBuffer(merged.data(), merged.size()).ToLocalChecked();
-        Local<Object> format = Nan::New<Object>();
-        Nan::Set(format, Nan::New("sampleRate").ToLocalChecked(), Nan::New<Number>(batch[i].sampleRate));
-        Nan::Set(format, Nan::New("channels").ToLocalChecked(), Nan::New<Integer>(batch[i].channels));
-        Nan::Set(format, Nan::New("bitDepth").ToLocalChecked(), Nan::New<Integer>(batch[i].bitDepth));
-        Nan::Set(format, Nan::New("isFloat").ToLocalChecked(), Nan::New<v8::Boolean>(batch[i].isFloat));
-        Nan::Set(format, Nan::New("gainDb").ToLocalChecked(), Nan::New<Number>(batch[j - 1].gainDb));
-        Nan::Set(format, Nan::New("hostTimeMs").ToLocalChecked(), Nan::New<Number>((double)batch[i].hostNs / 1e6));
-        Local<Function> callback = Nan::New(target);
-        Local<Value> argv[2] = {buffer, format};
-        Nan::Call(callback, Nan::GetCurrentContext()->Global(), 2, argv);
-        g_micSinkDelivered.fetch_add(j - i, std::memory_order_relaxed);
-        i = j;
-    }
-}
-
-static void MicSinkEnsureHandle() {
-    if (!g_micSinkAsyncHandle) {
-        uv_async_t* h = new uv_async_t;
-        uv_async_init(uv_default_loop(), h, MicSinkDrainCallback);
-        g_micSinkAsyncHandle = h;
-    }
-}
-
-// Separate callback for microphone audio
-static void MicStreamingAsyncCallback(uv_async_t* handle) {
-    Nan::HandleScope scope;
-    
-    // Get the data from the handle
-    StreamingData* data = static_cast<StreamingData*>(handle->data);
-    if (!data || g_micStreamingCallback.IsEmpty()) {
-        if (data) delete data;
-        return;
-    }
-    
-    // Create Buffer from audio data
-    Local<Object> buffer = Nan::CopyBuffer(data->audioData.data(), data->audioData.size()).ToLocalChecked();
-    
-    // Create format object
-    Local<Object> format = Nan::New<Object>();
-    Nan::Set(format, Nan::New("sampleRate").ToLocalChecked(), Nan::New<Number>(data->sampleRate));
-    Nan::Set(format, Nan::New("channels").ToLocalChecked(), Nan::New<Integer>(data->channels));
-    Nan::Set(format, Nan::New("bitDepth").ToLocalChecked(), Nan::New<Integer>(data->bitDepth));
-    Nan::Set(format, Nan::New("isFloat").ToLocalChecked(), Nan::New<v8::Boolean>(data->isFloat));
-    
-    Nan::Set(format, Nan::New("gainDb").ToLocalChecked(), Nan::New<Number>(data->gainDb));
-    Nan::Set(format, Nan::New("hostTimeMs").ToLocalChecked(), Nan::New<Number>((double)data->hostTimeNs / 1e6));
-
-    // Invoke callback
-    Local<Function> callback = Nan::New(g_micStreamingCallback);
-    Local<Value> argv[2] = {buffer, format};
-    Nan::Call(callback, Nan::GetCurrentContext()->Global(), 2, argv);
-
-    // Clean up
-    delete data;
-    handle->data = nullptr;
+static void MicStreamingAsyncCallback(uv_async_t* /*handle*/) {
+    SaysoAudioPipeDrain(g_micAudioPipe, g_micStreamingCallback, true);
 }
 
 // JS-thread drain for the lifecycle queue. Swap-then-invoke so producers never block on V8.
@@ -1005,13 +993,18 @@ static void audioCallback(CMSampleBufferRef sampleBuffer) {
         const uint32_t bytesPerFrame = g_audioFormat.mBytesPerFrame ? g_audioFormat.mBytesPerFrame : 1;
         sckStampNs = SaysoEstimateStampNs(sckNowNs, bytesToWrite / bytesPerFrame, g_audioFormat.mSampleRate);
     }
-    
-    SysSinkEnqueue(std::vector<char>(audioDataToWrite, audioDataToWrite + bytesToWrite),
-                   g_audioFormat.mSampleRate,
-                   (int)g_audioFormat.mChannelsPerFrame,
-                   (int)g_audioFormat.mBitsPerChannel,
-                   (g_audioFormat.mFormatFlags & kAudioFormatFlagIsFloat) != 0,
-                   sckStampNs, sckStampMeasured);
+
+    // Hand the chunk to the JS thread (dropped inside the post if no callback is set).
+    if (SaysoSystemAudioWanted()) {
+        StreamingData* data = new StreamingData();
+        data->audioData.assign(audioDataToWrite, audioDataToWrite + bytesToWrite);
+        data->sampleRate = g_audioFormat.mSampleRate;
+        data->channels = g_audioFormat.mChannelsPerFrame;
+        data->bitDepth = g_audioFormat.mBitsPerChannel;
+        data->isFloat = (g_audioFormat.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+        data->hostTimeNs = sckStampNs;
+        SaysoPostSystemAudio(data, sckStampMeasured);
+    }
 }
 
 // ScreenCaptureKit delegate
@@ -1121,9 +1114,13 @@ struct PendingSckStop {
     bool hasActualStartMs;
     bool stopFailed;
     std::string stopErrorDescription;
+    uint64_t callbackEpoch;   // g_sckCallbackEpoch when the stop began
 };
 
 static PendingSckStop* g_sckStopPending = nullptr;
+// Bumped by every SetStreamingCallback (JS thread only), so a stop's settle can tell whether JS has
+// installed a callback for a new session since the stop began.
+static uint64_t g_sckCallbackEpoch = 0;
 
 static Local<Promise> MakeRejectedPromise(Isolate* isolate, const char* msg) {
     Local<Context> context = isolate->GetCurrentContext();
@@ -1220,6 +1217,12 @@ static void SckStopSettledCb(uv_async_t* handle) {
         return;
     }
     g_sckStopPending = nullptr;
+    // Before the promise resolves, so JS sees the same order as when this ran in the SCK completion.
+    // Skipped if JS set a callback after the stop began: that one belongs to the next session.
+    if (g_sckCallbackEpoch == p->callbackEpoch) {
+        g_streamingCallback.Reset();
+        SaysoAudioPipeClose(g_sckAudioPipe);
+    }
 
     Nan::HandleScope scope;
     Isolate* isolate = Isolate::GetCurrent();
@@ -1689,6 +1692,16 @@ struct SaysoTapPipeline {
     double ioRate = 0;
     AudioStreamBasicDescription format = {};
     bool listenersInstalled = false;
+    // How many of the aggregate's input buffers carry the tap (1 if interleaved, else one per
+    // channel) and how many channels each carries. The aggregate's main sub-device is the output
+    // device, and if that device has its own input (USB headset, AirPods, Loom-style virtual
+    // devices) its mic streams come into the IOProc input too, AHEAD of the tap's. Reading every
+    // buffer mixed the rep's voice into the prospect stream, so the IO block reads only the LAST
+    // tapBufferCount buffers. Worked out from what the IO block receives, never by querying the
+    // aggregate's stream layout before AudioDeviceStart: that query left the IOProc never called
+    // (SAYSO tap stall, 2026-11-17).
+    UInt32 tapBufferCount = 0;
+    UInt32 tapChannelsPerBuffer = 0;
 };
 
 static dispatch_queue_t g_tapQueue = nullptr;
@@ -1704,6 +1717,31 @@ static std::atomic<bool> g_tapSleeping{false};
 static std::atomic<bool> g_tapRecovering{false};
 static std::atomic<int64_t> g_tapLastIoMs{0};
 static std::atomic<uint64_t> g_tapIoBuffers{0};
+static std::atomic<uint64_t> g_tapIoCalls{0};       // raw IO block invocations, for stall reports
+static std::atomic<uint32_t> g_tapInputBuffers{0};  // mNumberBuffers last seen by the IO block
+static std::atomic<bool> g_tapLayoutBad{false};     // the IO block saw a layout it refused to read
+static bool g_tapLayoutReported = false;            // tap queue: layout event emitted for this pipeline
+static bool g_tapLayoutFailReported = false;        // tap queue: tap_input_layout_failed sent this session
+// Stall handling, all tap queue. A pipeline that never gets an IO callback after AudioDeviceStart
+// is rebuilt fast (first start in a process routinely does this, Hestabit's original included).
+// Repeated stalls back off instead of tearing the output device down every few seconds: each
+// rebuild of the aggregate disturbs the output device, and a tight loop cut playback for every
+// app (2026-11-17). There is no backend to fall back to (14.4+ users have no Screen Recording
+// grant), so we keep retrying, just slower, and report once.
+static int64_t g_tapBuiltMs = 0;           // last successful build
+static uint64_t g_tapIoCallsAtBuild = 0;   // g_tapIoCalls snapshot at that build
+static int g_tapStallStreak = 0;           // consecutive stalls without a healthy run in between
+static int64_t g_tapStallHoldUntilMs = 0;  // no stall recovery before this
+// SAYSO-697: a started pipeline that gets no IO holds the output device, and other apps lose their
+// sound for as long as it exists. Past the free retries a pipeline that never ran is therefore torn
+// down for the wait ("parked", g_tapNextAutoRetryMs) instead of being rebuilt and left up.
+static AudioObjectID g_tapParkedOutputID = kAudioObjectUnknown;  // output device we parked on
+static bool g_tapStallLoopReported = false;
+static const int64_t kTapFirstIoDeadlineMs = 1500;
+static const int64_t kTapStallAgeMs = 4000;
+static const int64_t kTapHealthyRunMs = 10000;  // IO this long after a build resets the streak
+static const int kTapStallFreeRetries = 2;       // streak values recovered immediately
+static const int64_t kTapStallMaxHoldMs = 60000;
 static std::atomic<uint64_t> g_tapRecoveries{0};
 static std::atomic<double> g_tapRate{0};
 static std::atomic<int> g_tapChannels{0};
@@ -1745,41 +1783,74 @@ static bool SaysoReadTapFormat(AudioObjectID tap, AudioStreamBasicDescription& o
     return AudioObjectGetPropertyData(tap, &pa, 0, nullptr, &sz, &out) == noErr && sz == sizeof(out);
 }
 
-static void SaysoTapHandleInput(const AudioBufferList* abl, double sampleRate, const AudioTimeStamp* inputTime) {
+// IO queue. Reads only the tap's buffers (the last tapCount of the input list, see
+// SaysoTapPipeline::tapBufferCount) and hands them to the same pipe ScreenCaptureKit uses, so JS
+// sees one system-audio stream whichever backend runs.
+static void SaysoTapHandleInput(const AudioBufferList* abl, double sampleRate, UInt32 tapCount,
+                                UInt32 tapChannelsPerBuffer, const AudioTimeStamp* inputTime) {
+    if (!abl || tapCount == 0) {
+        return;
+    }
+    g_tapInputBuffers.store(abl->mNumberBuffers, std::memory_order_relaxed);
+    if (abl->mNumberBuffers < tapCount) {
+        g_tapLayoutBad.store(true, std::memory_order_relaxed);
+        return;
+    }
+    const UInt32 tapFirst = abl->mNumberBuffers - tapCount;
+    const AudioBuffer* tap = &abl->mBuffers[tapFirst];
+    for (UInt32 i = 0; i < tapCount; i++) {
+        if (tap[i].mNumberChannels != tapChannelsPerBuffer) {
+            // Not the shape the tap format promised: refuse rather than risk streaming the rep's
+            // mic as prospect audio. Reported once per pipeline by the watchdog.
+            g_tapLayoutBad.store(true, std::memory_order_relaxed);
+            return;
+        }
+    }
+    // Only now is this callback audio we can use. Stamping earlier made a pipeline whose layout is
+    // always rejected look healthy to the stall watchdog: silent, never rebuilt, never reported.
     g_tapLastIoMs.store(SaysoMonotonicMs(), std::memory_order_relaxed);
     g_tapIoBuffers.fetch_add(1, std::memory_order_relaxed);
-    if (!abl || abl->mNumberBuffers == 0) {
-        return;
-    }
-    const AudioBuffer& first = abl->mBuffers[0];
-    if (!first.mData || first.mDataByteSize == 0) {
-        return;
+    if (!SaysoSystemAudioWanted()) {
+        return;  // no JS callback and no echo canceller: don't allocate on the IO queue for nothing
     }
 
-    std::vector<char> out;
-    int channels = 0;
-    if (abl->mNumberBuffers == 1) {
-        channels = (int)std::max<UInt32>(1, first.mNumberChannels);
-        out.assign(static_cast<const char*>(first.mData), static_cast<const char*>(first.mData) + first.mDataByteSize);
+    StreamingData* data = new StreamingData();
+    if (tapCount == 1) {
+        // Interleaved: one buffer carrying every channel.
+        if (!tap[0].mData || tap[0].mDataByteSize == 0) {
+            delete data;
+            return;
+        }
+        data->channels = (int)std::max<UInt32>(1, tap[0].mNumberChannels);
+        data->audioData.assign(static_cast<const char*>(tap[0].mData),
+                               static_cast<const char*>(tap[0].mData) + tap[0].mDataByteSize);
     } else {
-        channels = (int)abl->mNumberBuffers;
-        UInt32 minBytes = first.mDataByteSize;
-        for (UInt32 i = 1; i < abl->mNumberBuffers; i++) {
-            minBytes = std::min(minBytes, abl->mBuffers[i].mDataByteSize);
+        // Non-interleaved: one mono buffer per channel (layout checked at build time). Interleave.
+        UInt32 minBytes = tap[0].mDataByteSize;
+        for (UInt32 i = 1; i < tapCount; i++) {
+            minBytes = std::min(minBytes, tap[i].mDataByteSize);
         }
         const size_t frames = minBytes / sizeof(float);
-        out.resize(frames * (size_t)channels * sizeof(float));
-        float* dst = reinterpret_cast<float*>(out.data());
-        for (UInt32 c = 0; c < abl->mNumberBuffers; c++) {
-            const float* src = static_cast<const float*>(abl->mBuffers[c].mData);
+        if (frames == 0) {
+            delete data;
+            return;
+        }
+        data->channels = (int)tapCount;
+        data->audioData.assign(frames * (size_t)tapCount * sizeof(float), 0);
+        float* dst = reinterpret_cast<float*>(data->audioData.data());
+        for (UInt32 c = 0; c < tapCount; c++) {
+            const float* src = static_cast<const float*>(tap[c].mData);
             if (!src) {
-                continue;
+                continue;  // stays silent rather than shifting channels
             }
             for (size_t f = 0; f < frames; f++) {
-                dst[f * (size_t)channels + c] = src[f];
+                dst[f * (size_t)tapCount + c] = src[f];
             }
         }
     }
+    data->sampleRate = sampleRate;
+    data->bitDepth = 32;
+    data->isFloat = true;
 
     if (g_actualStartMs == 0.0) {
         g_actualStartMs = (double)SaysoRealtimeNowMs();
@@ -1787,9 +1858,10 @@ static void SaysoTapHandleInput(const AudioBufferList* abl, double sampleRate, c
     uint64_t stampNs = 0;
     const bool measured = SaysoHostNsFromAudioTimeStamp(inputTime, stampNs);
     if (!measured) {
-        stampNs = SaysoEstimateStampNs(SaysoHostNowNs(), channels > 0 ? out.size() / ((size_t)channels * sizeof(float)) : 0, sampleRate);
+        stampNs = SaysoEstimateStampNs(SaysoHostNowNs(), data->audioData.size() / ((size_t)data->channels * sizeof(float)), sampleRate);
     }
-    SysSinkEnqueue(std::move(out), sampleRate, channels, 32, true, stampNs, measured);
+    data->hostTimeNs = stampNs;
+    SaysoPostSystemAudio(data, measured);
 }
 
 static void SaysoTapScheduleEvaluate(const char* reason);
@@ -1822,6 +1894,12 @@ static void SaysoTapEvaluate(const std::string& reason, uint64_t session) {
     }
     const char* why = nullptr;
     if (g_tap.tapID == kAudioObjectUnknown) {
+        // Parked on this same output device: the wait stands. Only a real device change, which
+        // may well work, rebuilds early.
+        if (g_tapNextAutoRetryMs != 0 && SaysoMonotonicMs() < g_tapNextAutoRetryMs &&
+            g_tapParkedOutputID != kAudioObjectUnknown && SaysoGetDefaultOutputDeviceID() == g_tapParkedOutputID) {
+            return;
+        }
         why = "no_pipeline";
     } else {
         AudioObjectID currentOut = SaysoGetDefaultOutputDeviceID();
@@ -1986,14 +2064,26 @@ static bool SaysoTapBuildPipeline(uint64_t session, std::string& err) {
         if (p.ioRate <= 0) {
             p.ioRate = p.outputRate > 0 ? p.outputRate : p.format.mSampleRate;
         }
+
+        {
+            const bool nonInterleaved = (p.format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+            p.tapBufferCount = nonInterleaved ? p.format.mChannelsPerFrame : 1;
+            p.tapChannelsPerBuffer = nonInterleaved ? 1 : p.format.mChannelsPerFrame;
+            g_tapInputBuffers.store(0);
+            g_tapLayoutBad.store(false);
+            g_tapLayoutReported = false;
+        }
         const double rate = p.ioRate;
+        const UInt32 tapCount = p.tapBufferCount;
+        const UInt32 tapChannels = p.tapChannelsPerBuffer;
         AudioDeviceIOBlock ioBlock = ^(const AudioTimeStamp* , const AudioBufferList* inInputData,
                                        const AudioTimeStamp* inInputTime, AudioBufferList* ,
                                        const AudioTimeStamp* ) {
+            g_tapIoCalls.fetch_add(1, std::memory_order_relaxed);
             if (session != g_tapSession.load(std::memory_order_relaxed)) {
                 return;
             }
-            SaysoTapHandleInput(inInputData, rate, inInputTime);
+            SaysoTapHandleInput(inInputData, rate, tapCount, tapChannels, inInputTime);
         };
         st = AudioDeviceCreateIOProcIDWithBlock(&p.procID, p.aggID, g_tapIoQueue, ioBlock);
         if (st != noErr || !p.procID) {
@@ -2046,14 +2136,20 @@ static void SaysoTapTeardownAll() {
     SaysoTapTeardownPipeline();
     g_tapRecovering.store(false);
     g_tapNextAutoRetryMs = 0;
-    SysSinkClear();
+    g_tapParkedOutputID = kAudioObjectUnknown;
     if (hadPipeline) {
         EmitLifecycleEvent("tap_teardown_complete");
     }
 }
 
 static void SaysoTapRecoverAttempt(std::string reason, uint64_t session, int attempt, int64_t startedMs) {
-    if (session != g_tapSession.load() || !g_tapWanted.load()) {
+    if (session != g_tapSession.load()) {
+        // A retry scheduled by an earlier session. The newer session reset g_tapRecovering when it
+        // started (SaysoTapStartOnQueue) and may own it now: clearing it here let a second rebuild
+        // chain start.
+        return;
+    }
+    if (!g_tapWanted.load()) {
         g_tapRecovering.store(false);
         return;
     }
@@ -2064,8 +2160,11 @@ static void SaysoTapRecoverAttempt(std::string reason, uint64_t session, int att
     SaysoTapTeardownPipeline();
     std::string err;
     if (SaysoTapBuildPipeline(session, err)) {
+        g_tapBuiltMs = SaysoMonotonicMs();
+        g_tapIoCallsAtBuild = g_tapIoCalls.load();
         g_tapRecovering.store(false);
         g_tapNextAutoRetryMs = 0;
+        g_tapParkedOutputID = kAudioObjectUnknown;
         g_tapRecoveries.fetch_add(1, std::memory_order_relaxed);
         EmitLifecycleEvent("tap_recovery_succeeded reason=" + reason + " attempts=" + std::to_string(attempt + 1) +
                            " elapsed_ms=" + std::to_string(SaysoMonotonicMs() - startedMs));
@@ -2076,6 +2175,7 @@ static void SaysoTapRecoverAttempt(std::string reason, uint64_t session, int att
     if (attempt >= kMaxRetries) {
         g_tapRecovering.store(false);
         g_tapNextAutoRetryMs = SaysoMonotonicMs() + 30000;
+        g_tapParkedOutputID = kAudioObjectUnknown;  // a failed build is not a park: device events may retry
         EmitLifecycleEvent("tap_recovery_failed reason=" + reason + " attempts=" + std::to_string(attempt + 1) +
                            " error=" + err);
         return;
@@ -2112,8 +2212,8 @@ static void SaysoTapStartWatchdog(uint64_t session) {
         g_tapWatchdog = nullptr;
     }
     g_tapWatchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_tapQueue);
-    dispatch_source_set_timer(g_tapWatchdog, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-                              2 * NSEC_PER_SEC, 500 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(g_tapWatchdog, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                              1 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(g_tapWatchdog, ^{
         if (session != g_tapSession.load() || !g_tapWanted.load() || g_tapSleeping.load() || g_tapRecovering.load()) {
             return;
@@ -2121,10 +2221,73 @@ static void SaysoTapStartWatchdog(uint64_t session) {
         const int64_t now = SaysoMonotonicMs();
         const bool havePipeline = g_tap.tapID != kAudioObjectUnknown;
         if (havePipeline) {
-            const int64_t ageMs = now - g_tapLastIoMs.load();
-            if (ageMs > 4000 && SaysoOutputDeviceRunning(g_tap.outputDeviceID)) {
-                EmitLifecycleEvent("tap_io_stalled age_ms=" + std::to_string(ageMs));
-                SaysoTapRecover("io_stalled", session);
+            const UInt32 inBuffers = g_tapInputBuffers.load();
+            if (!g_tapLayoutReported && inBuffers > 0) {
+                g_tapLayoutReported = true;
+                const UInt32 skipped = inBuffers >= g_tap.tapBufferCount ? inBuffers - g_tap.tapBufferCount : 0;
+                if (g_tapLayoutBad.load()) {
+                    // Once per session: a device whose layout is always rejected stalls, gets rebuilt
+                    // and rejects again on every pipeline, and "_failed" goes to Sentry each time.
+                    if (!g_tapLayoutFailReported) {
+                        g_tapLayoutFailReported = true;
+                        EmitLifecycleEvent("tap_input_layout_failed input_buffers=" + std::to_string(inBuffers) +
+                                           " tap_buffers=" + std::to_string(g_tap.tapBufferCount) +
+                                           " tap_channels_per_buffer=" + std::to_string(g_tap.tapChannelsPerBuffer));
+                    }
+                } else if (skipped > 0) {
+                    EmitLifecycleEvent("tap_skipping_device_input buffers=" + std::to_string(skipped));
+                }
+            }
+            const int64_t lastIoMs = g_tapLastIoMs.load();
+            const int64_t ageMs = now - lastIoMs;
+            const bool neverRan = g_tapIoCalls.load() == g_tapIoCallsAtBuild;
+            if (!neverRan && lastIoMs - g_tapBuiltMs >= kTapHealthyRunMs) {
+                g_tapStallStreak = 0;  // this pipeline ran fine for a while: past stalls are history
+            }
+            // A pipeline that never got a callback is dead from the start: check it early, but only
+            // on the first try of a streak so a slow-starting device can't be rebuilt in a loop.
+            const bool firstIoMissed = neverRan && g_tapStallStreak == 0 && now - g_tapBuiltMs > kTapFirstIoDeadlineMs;
+            const bool stalled = ageMs > kTapStallAgeMs || firstIoMissed;
+            // The hold spaces out rebuilds of a pipeline that ran. It must not keep a dead one up:
+            // past the free retries, a pipeline that never ran is judged as soon as it is stalled.
+            const bool holdOver = now >= g_tapStallHoldUntilMs || (neverRan && g_tapStallStreak >= kTapStallFreeRetries);
+            if (stalled && holdOver && SaysoOutputDeviceRunning(g_tap.outputDeviceID)) {
+                g_tapStallStreak++;
+                const char* reason = g_tapLayoutBad.load()                          ? "layout_rejected"
+                                     : firstIoMissed && ageMs <= kTapStallAgeMs ? "no_first_io"
+                                                                                  : "io_stalled";
+                EmitLifecycleEvent(std::string("tap_io_stalled reason=") + reason + " age_ms=" + std::to_string(ageMs) +
+                                   " never_ran=" + std::to_string((int)neverRan) +
+                                   " streak=" + std::to_string(g_tapStallStreak) +
+                                   " io_calls=" + std::to_string(g_tapIoCalls.load()) +
+                                   " handled=" + std::to_string(g_tapIoBuffers.load()));
+                if (g_tapStallStreak > kTapStallFreeRetries) {
+                    const int over = g_tapStallStreak - kTapStallFreeRetries - 1;
+                    const int64_t holdMs = std::min<int64_t>(kTapStallMaxHoldMs, (int64_t)5000 << std::min(over, 4));
+                    g_tapStallHoldUntilMs = now + holdMs;
+                    if (!g_tapStallLoopReported) {
+                        g_tapStallLoopReported = true;  // "_failed" escalates to Sentry in audioManager
+                        EmitLifecycleEvent("tap_stall_recovery_failed streak=" + std::to_string(g_tapStallStreak) +
+                                           " output_device=" + std::to_string(g_tap.outputDeviceID));
+                    }
+                    EmitLifecycleEvent("tap_stall_backoff streak=" + std::to_string(g_tapStallStreak) +
+                                       " next_retry_ms=" + std::to_string(holdMs) +
+                                       " parked=" + std::to_string((int)neverRan));
+                    if (neverRan) {
+                        // SAYSO-697: a started aggregate that never gets IO holds the output device,
+                        // and other apps lose their sound for as long as it exists. Rebuilding right
+                        // away just leaves the next dead one in place for the whole hold, so wait
+                        // with nothing built; the no-pipeline branch below retries when it is due.
+                        g_tapParkedOutputID = g_tap.outputDeviceID;
+                        SaysoTapTeardownPipeline();
+                        g_tapStallHoldUntilMs = 0;
+                        g_tapNextAutoRetryMs = now + holdMs;
+                        return;
+                    }
+                    // Ran, then stalled: recover now; the hold spaces out the NEXT rebuild if this
+                    // one stalls too.
+                }
+                SaysoTapRecover(reason, session);
             }
         } else if (g_tapNextAutoRetryMs != 0 && now >= g_tapNextAutoRetryMs) {
             SaysoTapRecover("auto_retry", session);
@@ -2201,9 +2364,24 @@ static void SaysoTapStartOnQueue(uint64_t startGen, uint64_t session) {
         return;
     }
     SckStartAdvanceStage(startGen, SckStartStage::building_tap);
+    // A new session owns recovery from here. A chain left over from an earlier session (a start
+    // without a full stop in between, e.g. around sleep) bails on the session check without
+    // touching the flag, so a stale `true` would otherwise disable the watchdog for this session.
+    if (session == g_tapSession.load()) {
+        g_tapRecovering.store(false);
+        g_tapLayoutFailReported = false;
+    }
 
-    if (SaysoPreflightAudioCapture() == AudioCapturePerm::denied) {
-        failStart("system_audio_permission_denied: System Audio Recording permission is denied");
+    // Reason tokens per docs/MACOS_AUDIO_CAPTURE_PERMISSIONS.md §2. not-determined is rejected rather
+    // than started: AudioDeviceStart would pop the macOS prompt in the middle of a sales call, and
+    // prompts belong to the permissions step.
+    const AudioCapturePerm perm = SaysoPreflightAudioCapture();
+    if (perm == AudioCapturePerm::denied) {
+        failStart("tap_permission_denied: System Audio Recording permission is denied");
+        return;
+    }
+    if (perm == AudioCapturePerm::notDetermined) {
+        failStart("tap_permission_not_determined: System Audio Recording permission has not been requested");
         return;
     }
 
@@ -2212,6 +2390,11 @@ static void SaysoTapStartOnQueue(uint64_t startGen, uint64_t session) {
         failStart("tap_start_failed: " + err);
         return;
     }
+    g_tapBuiltMs = SaysoMonotonicMs();
+    g_tapIoCallsAtBuild = g_tapIoCalls.load();
+    g_tapStallStreak = 0;
+    g_tapStallHoldUntilMs = 0;
+    g_tapStallLoopReported = false;
 
     if (SettleSckStartForGeneration(startGen, false, "")) {
         g_isCapturing.store(true);
@@ -2254,10 +2437,18 @@ NAN_METHOD(StartSystemAudioCapture) {
     
     // Reset streaming-only flag
     g_streamingOnly = false;
+    // SAYSO-513 S-3: JS asks for ScreenCaptureKit for THIS start only (System Audio not granted yet,
+    // Screen Recording is). Deliberately not g_forceScreenCaptureKit: that would also flip
+    // getSystemAudioBackend(), and with it the permission policy the rest of the app reads.
+    bool forceSckThisStart = false;
     
     // Check if streamingOnly option is provided
     if (info.Length() > 0 && info[0]->IsObject()) {
         Local<Object> options = Nan::To<Object>(info[0]).ToLocalChecked();
+        Local<Value> forceSckValue = Nan::Get(options, Nan::New("forceScreenCaptureKit").ToLocalChecked()).ToLocalChecked();
+        if (forceSckValue->IsBoolean()) {
+            forceSckThisStart = Nan::To<bool>(forceSckValue).FromJust();
+        }
         Local<Value> streamingOnlyValue = Nan::Get(options, Nan::New("streamingOnly").ToLocalChecked()).ToLocalChecked();
         if (!streamingOnlyValue->IsUndefined() && streamingOnlyValue->IsBoolean()) {
             g_streamingOnly = Nan::To<bool>(streamingOnlyValue).FromJust();
@@ -2315,7 +2506,7 @@ NAN_METHOD(StartSystemAudioCapture) {
         std::lock_guard<std::mutex> lk(g_sckStartMutex);
         g_sckStartPending = pending;
     }
-    const bool useTap = g_streamingOnly && SaysoShouldUseTap();
+    const bool useTap = g_streamingOnly && SaysoShouldUseTap() && !forceSckThisStart;
     const char* backendTag = useTap ? "tap" : "sck";
     NSLog(@"🎤 [NATIVE] %s start pending (gen=%llu)", backendTag, (unsigned long long)startGen);
 
@@ -2325,7 +2516,9 @@ NAN_METHOD(StartSystemAudioCapture) {
     int64_t watchdogNs = 10 * NSEC_PER_SEC;
     if (useTap) {
         AudioCapturePerm perm = SaysoPreflightAudioCapture();
-        if (perm == AudioCapturePerm::notDetermined || perm == AudioCapturePerm::unknown) {
+        // Only `unknown` (private TCC API unavailable) can still surface the macOS prompt at start —
+        // `not-determined` is rejected in SaysoTapStartOnQueue. Give the user time to answer it.
+        if (perm == AudioCapturePerm::unknown) {
             watchdogNs = 120 * NSEC_PER_SEC;
         }
     }
@@ -2561,6 +2754,7 @@ NAN_METHOD(StopSystemAudioCapture) {
     pending->actualStartMsCopy = g_actualStartMs;
     pending->hasActualStartMs = g_actualStartMs > 0.0;
     pending->stopFailed = false;
+    pending->callbackEpoch = g_sckCallbackEpoch;
     
     MaybeLocal<Promise::Resolver> maybeFirst = Promise::Resolver::New(context);
     if (maybeFirst.IsEmpty()) {
@@ -2626,10 +2820,8 @@ NAN_METHOD(StopSystemAudioCapture) {
         g_isCapturing = false;
         g_streamingOnly = false;
         closeAudioFile();
-        g_streamingCallback.Reset();
-        g_sysSinkAccepting.store(false, std::memory_order_release);
-        SysSinkClear();
-        
+        // The streaming callback + handle are torn down in SckStopSettledCb, on the JS thread.
+
         g_stream = nil;
         g_filter = nil;
         g_config = nil;
@@ -2699,12 +2891,141 @@ static void SaysoRemoveMicEngineConfigChangeObserver() {
     }
 }
 
+static dispatch_queue_t SaysoMicRouteRestartQueue();
+
+// SAYSO-430: a stopped engine is parked here for kMicEngineQuarantineMs before its real release.
+// Both obvious alternatives crash, so do NOT "simplify" this back to an immediate release:
+//   - Never releasing (pre-SAYSO-361): the leaked engine's AVAudioIOUnit keeps its HAL property
+//     listener registered forever, and a later device change fires it at a dead engine →
+//     SAYSO-APP-5T (PartitionAlloc CorruptionDetected).
+//   - Releasing immediately (SAYSO-361 → 1.3.x): AVAudioIOUnit delivers HAL property changes as
+//     blocks on its own serial queue holding a raw pointer to itself, and unregistering the listener
+//     in dealloc can't cancel a block that's already queued. We tear down *because* the device just
+//     changed, so that backlog is at its largest exactly when we free → SAYSO-APP-82 (wild isa in
+//     IOUnitPropertyListener → objc_msgSend).
+// A fixed delay alone is not enough: the race harness (scenario F) still faulted inside the listener
+// when a 5s-old engine was freed while a plug/unplug was in progress, because each new device change
+// queues fresh blocks against every engine still alive. So an engine is released only once it is at
+// least kMicEngineQuarantineMs old AND no audio device change has been seen for kMicEngineQuietMs —
+// i.e. when its listener's backlog is empty and nothing is refilling it.
+// Evicting early brings the race back, so the only cap is kMicEngineMaxParkMs: devices that never
+// settle for 3s (a flapping Bluetooth link) would otherwise keep every engine alive forever. Even
+// then the release waits for a kMicEngineMaxParkQuietMs lull, never mid-burst. Normal
+// worst case (SAYSO-383's cold-start retry under device churn) is single-digit engines alive at
+// once; kMicEngineQuarantineWarnCount flags anything beyond that. Only touched on
+// SaysoMicRouteRestartQueue, so the deque needs no lock.
+static const int64_t kMicEngineQuarantineMs = 5000;
+static const int64_t kMicEngineQuietMs = 3000;
+static const int64_t kMicEngineMaxParkMs = 60000;
+static const int64_t kMicEngineMaxParkQuietMs = 500;   // the backstop still waits for a short lull
+static const int64_t kMicEngineReapCheckMs = 1000;
+static const size_t kMicEngineQuarantineWarnCount = 10;
+struct SaysoParkedMicEngine {
+    AVAudioEngine* engine;
+    uint64_t parkedNs;
+};
+// Never freed: the reaper can fire on the restart queue while exit() runs static destructors.
+static std::deque<SaysoParkedMicEngine>& g_quarantinedMicEngines = *new std::deque<SaysoParkedMicEngine>();
+static bool g_micEngineReapScheduled = false;
+static std::atomic<uint64_t> g_lastAudioDeviceChangeNs{0};
+
+static uint64_t SaysoNowNs() {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+// Monotonic max: a writer preempted between reading the clock and storing must not move the stamp
+// back over a newer change.
+static void SaysoNoteAudioDeviceChange() {
+    const uint64_t t = SaysoNowNs();
+    uint64_t prev = g_lastAudioDeviceChangeNs.load(std::memory_order_relaxed);
+    while (prev < t && !g_lastAudioDeviceChangeNs.compare_exchange_weak(prev, t, std::memory_order_relaxed)) {
+    }
+}
+
+// Has no device change been seen for `ms`? Read the stamp before the clock: a change stamped in
+// between is then at most "now", never newer, so the unsigned difference cannot wrap.
+static bool SaysoAudioDevicesQuietFor(int64_t ms) {
+    const uint64_t lastChange = g_lastAudioDeviceChangeNs.load(std::memory_order_relaxed);
+    const uint64_t now = SaysoNowNs();
+    return now >= lastChange && now - lastChange >= (uint64_t)ms * NSEC_PER_MSEC;
+}
+
+// Process-lifetime watchers feeding g_lastAudioDeviceChangeNs. Installed on the first quarantine and
+// never removed. The engine notification (object:nil) covers changes that never touch the system
+// object, e.g. an aggregate's sub-device list.
+static void SaysoInstallAudioDeviceChangeWatch() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        AudioObjectPropertyListenerBlock stamp = ^(UInt32, const AudioObjectPropertyAddress*) {
+            SaysoNoteAudioDeviceChange();
+        };
+        const AudioObjectPropertySelector selectors[] = {
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioHardwarePropertyDevices,
+        };
+        for (AudioObjectPropertySelector sel : selectors) {
+            AudioObjectPropertyAddress addr = {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            OSStatus st = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr, q, stamp);
+            if (st != noErr) {
+                NSLog(@"⚠️ [NATIVE] device-change watch for engine release failed (selector %u, status %d)",
+                      (unsigned)sel, (int)st);
+            }
+        }
+        [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification*) {
+            SaysoNoteAudioDeviceChange();
+        }];
+    });
+}
+
+// Runs on SaysoMicRouteRestartQueue; reschedules itself while anything is parked.
+static void SaysoScheduleMicEngineReap() {
+    if (g_micEngineReapScheduled) return;
+    g_micEngineReapScheduled = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kMicEngineReapCheckMs * NSEC_PER_MSEC),
+                   SaysoMicRouteRestartQueue(), ^{
+        g_micEngineReapScheduled = false;
+        // Parked in order, so the front is always the oldest. Quiet is re-checked right before each
+        // release, so a change that lands mid-loop stops it.
+        const uint64_t minAgeNs = (uint64_t)(kMicEngineQuarantineMs * NSEC_PER_MSEC);
+        const uint64_t maxAgeNs = (uint64_t)kMicEngineMaxParkMs * NSEC_PER_MSEC;
+        while (!g_quarantinedMicEngines.empty()) {
+            const uint64_t age = SaysoNowNs() - g_quarantinedMicEngines.front().parkedNs;
+            const bool normal = age >= minAgeNs && SaysoAudioDevicesQuietFor(kMicEngineQuietMs);
+            // Backstop for devices that never settle for 3s: still never in the middle of a burst.
+            const bool backstop = age >= maxAgeNs && SaysoAudioDevicesQuietFor(kMicEngineMaxParkQuietMs);
+            if (!normal && !backstop) break;
+            if (!normal) {
+                NSLog(@"⚠️ [NATIVE] releasing a mic engine parked %llus without a 3s quiet period — devices keep changing",
+                      (unsigned long long)(age / NSEC_PER_SEC));
+            }
+            [g_quarantinedMicEngines.front().engine release];
+            g_quarantinedMicEngines.pop_front();
+        }
+        if (!g_quarantinedMicEngines.empty()) SaysoScheduleMicEngineReap();
+    });
+}
+
+// Takes over the caller's +1 on `engine` (from alloc). The caller must already have stopped it.
+static void SaysoQuarantineMicEngine(AVAudioEngine* engine) {
+    SaysoInstallAudioDeviceChangeWatch();
+    // We tear down because something just changed, even if the watch hasn't seen it yet.
+    SaysoNoteAudioDeviceChange();
+    g_quarantinedMicEngines.push_back({engine, SaysoNowNs()});
+    if (g_quarantinedMicEngines.size() == kMicEngineQuarantineWarnCount + 1) {   // once per spike
+        NSLog(@"⚠️ [NATIVE] %zu mic engines in quarantine (expected ≤ %zu) — engine churn is unusually high",
+              g_quarantinedMicEngines.size(), kMicEngineQuarantineWarnCount);
+    }
+    SaysoScheduleMicEngineReap();
+}
+
 // Tear down mic engine + tap without clearing Node callbacks (internal retry path).
-// SAYSO-361: ARC is off in this file (binding.gyp has no -fobjc-arc), so the explicit release
-// below is required — without it g_micEngine leaks on every call, and the leaked AVAudioEngine's
-// AVAudioIOUnit keeps its HAL property listener registered after we consider it dead. A later
-// hardware-format-changed callback (any device/route change, not necessarily on this engine) then
-// fires at the dead listener and frees an already-recycled PartitionAlloc slot — see SAYSO-APP-5T.
+// SAYSO-361: ARC is off in this file (binding.gyp has no -fobjc-arc), so the engine must be
+// released explicitly — but not immediately; see SaysoQuarantineMicEngine (SAYSO-430).
 static void MicEngineTeardownOnly() {
     g_micEngineRunning.store(false);
     SaysoRemoveMicEngineConfigChangeObserver();
@@ -2714,7 +3035,7 @@ static void MicEngineTeardownOnly() {
     }
     if (g_micEngine) {
         [g_micEngine stop];
-        [g_micEngine release];
+        SaysoQuarantineMicEngine(g_micEngine);
         g_micEngine = nullptr;
     }
 }
@@ -2901,16 +3222,19 @@ static std::vector<float> g_agcAccum;
 static uint64_t g_agcAccumStampNs = 0;
 static const size_t kAgcBlockFrames = 8;
 
+// ~5s of 10 ms echo-pipeline frames.
+static const size_t kEchoMicMaxPending = 512;
+
 static void SaysoEchoDeliver(const int16_t* pcm, size_t n, float gainDb, uint64_t hostNs) {
-    MicOutChunk c;
-    c.data.assign(reinterpret_cast<const char*>(pcm), reinterpret_cast<const char*>(pcm) + n * sizeof(int16_t));
-    c.sampleRate = sayso::echo::EchoPipeline::kSampleRate;
-    c.channels = 1;
-    c.bitDepth = 16;
-    c.isFloat = false;
-    c.gainDb = gainDb;
-    c.hostNs = hostNs;
-    MicSinkEnqueue(std::move(c));
+    StreamingData* data = new StreamingData();
+    data->audioData.assign(reinterpret_cast<const char*>(pcm), reinterpret_cast<const char*>(pcm) + n * sizeof(int16_t));
+    data->sampleRate = sayso::echo::EchoPipeline::kSampleRate;
+    data->channels = 1;
+    data->bitDepth = 16;
+    data->isFloat = false;
+    data->gainDb = gainDb;
+    data->hostTimeNs = hostNs;
+    SaysoAudioPipePost(g_micAudioPipe, data, kEchoMicMaxPending);
 }
 
 static void SaysoEchoFlushAgcAccum() {
@@ -2972,7 +3296,8 @@ static bool TryStartMicrophoneCaptureOnce(int waitForFirstTapMs, const char** fa
 
     if (!g_micInputNode) {
         NSLog(@"❌ [NATIVE] Failed to get input node from audio engine");
-        [g_micEngine release];
+        // Reading inputNode already created the IO unit and its HAL listener — same hazard as teardown.
+        SaysoQuarantineMicEngine(g_micEngine);
         g_micEngine = nullptr;
         if (failReason) *failReason = "no_input_node";
         return false;
@@ -2991,15 +3316,10 @@ static bool TryStartMicrophoneCaptureOnce(int waitForFirstTapMs, const char** fa
         g_micTapCallbacks.fetch_add(1, std::memory_order_relaxed);
         g_micTapLastCallbackMs.store(SaysoRealtimeNowMs(), std::memory_order_relaxed);
         
-        if (!g_micStreamingAsyncHandle) {
+        // No V8 access here: an open pipe is the "callback is set" signal (SAYSO-362).
+        if (!SaysoAudioPipeIsOpen(g_micAudioPipe)) {
             g_micTapDroppedNoHandle.fetch_add(1, std::memory_order_relaxed);
-            NSLog(@"⚠️ [NATIVE] Mic callback skipped - microphone streaming async handle is null");
-            return;
-        }
-        
-        if (g_micStreamingCallback.IsEmpty()) {
-            g_micTapDroppedNoCallback.fetch_add(1, std::memory_order_relaxed);
-            NSLog(@"⚠️ [NATIVE] Mic callback skipped - microphone streaming callback is empty");
+            NSLog(@"⚠️ [NATIVE] Mic callback skipped - no microphone streaming callback set");
             return;
         }
         
@@ -3150,11 +3470,14 @@ static bool TryStartMicrophoneCaptureOnce(int waitForFirstTapMs, const char** fa
         g_micStamps.Observe(micStampNs, micSentFrames, bufferFormat.sampleRate, micStampMeasured, micCallbackNs);
         streamData->hostTimeNs = micStampNs;
         
+        // Re-checked under the lock: JS may have cleared the callback since the check above.
+        if (!SaysoAudioPipePost(g_micAudioPipe, streamData)) {
+            g_micTapDroppedNoHandle.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         g_micFirstTapSeen.store(true, std::memory_order_release);
         g_micTapDelivered.fetch_add(1, std::memory_order_relaxed);
         g_micTapLastDeliveredMs.store(SaysoRealtimeNowMs(), std::memory_order_relaxed);
-        g_micStreamingAsyncHandle->data = streamData;
-        uv_async_send(g_micStreamingAsyncHandle);
     }];
     } @catch (NSException *ex) {
         NSLog(@"❌ [NATIVE] installTapOnBus failed: %@ — %@", ex.name, ex.reason);
@@ -3287,7 +3610,7 @@ static void SaysoPerformMicRestartIfCapturing(BOOL forcedAfterDefaultInputNotifi
     if (!g_isMicCapturing) {
         return;
     }
-    if (g_micStreamingCallback.IsEmpty() || !g_micStreamingAsyncHandle) {
+    if (!SaysoAudioPipeIsOpen(g_micAudioPipe)) {   // no V8 access off the JS thread
         return;
     }
 
@@ -3474,11 +3797,7 @@ NAN_METHOD(StartMicrophoneCapture) {
         return;
     }
 
-    if (!g_micStreamingAsyncHandle) {
-        g_micStreamingAsyncHandle = new uv_async_t;
-        uv_async_init(uv_default_loop(), g_micStreamingAsyncHandle, MicStreamingAsyncCallback);
-    }
-    MicSinkEnsureHandle();
+    SaysoAudioPipeOpen(g_micAudioPipe, MicStreamingAsyncCallback);
 
     __block bool alreadyActive = false;
     __block bool started = false;
@@ -3766,10 +4085,11 @@ NAN_METHOD(GetMicInputDiagnostics) {
 
 // Set streaming callback for real-time audio chunks
 NAN_METHOD(SetStreamingCallback) {
+    g_sckCallbackEpoch++;
     if (info.Length() < 1 || info[0]->IsNull() || info[0]->IsUndefined()) {
-        g_sysSinkAccepting.store(false, std::memory_order_release);
         g_streamingCallback.Reset();
-        SysSinkClear();
+        SaysoAudioPipeClose(g_sckAudioPipe);
+
         info.GetReturnValue().Set(Nan::New<v8::Boolean>(true));
         return;
     }
@@ -3782,19 +4102,7 @@ NAN_METHOD(SetStreamingCallback) {
     // Store persistent reference to callback
     g_streamingCallback.Reset(Nan::To<Function>(info[0]).ToLocalChecked());
     
-    if (!g_sysSinkAsyncHandle) {
-        uv_async_t* handle = new uv_async_t();
-        if (uv_async_init(uv_default_loop(), handle, SysSinkDrainCallback) != 0) {
-            delete handle;
-            g_streamingCallback.Reset();
-            Nan::ThrowError("Failed to initialize system audio sink");
-            return;
-        }
-        uv_unref(reinterpret_cast<uv_handle_t*>(handle));
-        g_sysSinkAsyncHandle = handle;
-    }
-    SysSinkClear();
-    g_sysSinkAccepting.store(true, std::memory_order_release);
+    SaysoAudioPipeOpen(g_sckAudioPipe, StreamingAsyncCallback);
     
     NSLog(@"🎤 [NATIVE] Streaming callback set");
     info.GetReturnValue().Set(Nan::New<v8::Boolean>(true));
@@ -3803,19 +4111,9 @@ NAN_METHOD(SetStreamingCallback) {
 // Set microphone-specific streaming callback
 NAN_METHOD(SetMicrophoneStreamingCallback) {
     if (info.Length() < 1 || info[0]->IsNull() || info[0]->IsUndefined()) {
-        g_micSinkAccepting.store(false, std::memory_order_release);
-        MicSinkClear();
         // Clear callback
         g_micStreamingCallback.Reset();
-        
-        // Clean up async handle
-        if (g_micStreamingAsyncHandle) {
-            uv_async_t* handleToDelete = g_micStreamingAsyncHandle;
-            g_micStreamingAsyncHandle = nullptr;
-            uv_close((uv_handle_t*)handleToDelete, [](uv_handle_t* handle) {
-                delete reinterpret_cast<uv_async_t*>(handle);
-            });
-        }
+        SaysoAudioPipeClose(g_micAudioPipe);
         
         info.GetReturnValue().Set(Nan::New<v8::Boolean>(true));
         return;
@@ -3828,15 +4126,8 @@ NAN_METHOD(SetMicrophoneStreamingCallback) {
     
     // Store persistent reference to callback
     g_micStreamingCallback.Reset(Nan::To<Function>(info[0]).ToLocalChecked());
-    MicSinkEnsureHandle();
-    MicSinkClear();
-    g_micSinkAccepting.store(true, std::memory_order_release);
     
-    // Create async handle if it doesn't exist
-    if (!g_micStreamingAsyncHandle) {
-        g_micStreamingAsyncHandle = new uv_async_t();
-        uv_async_init(uv_default_loop(), g_micStreamingAsyncHandle, MicStreamingAsyncCallback);
-    }
+    SaysoAudioPipeOpen(g_micAudioPipe, MicStreamingAsyncCallback);
     
     info.GetReturnValue().Set(Nan::New<v8::Boolean>(true));
 }
@@ -4390,7 +4681,7 @@ static void SaysoEchoEngage() {
     g_agcAccum.clear();
     g_echoMicMultiChannel.store(false, std::memory_order_relaxed);
     g_echoAgcResetRequested.store(false, std::memory_order_relaxed);
-    MicSinkClear();
+    SaysoAudioPipeDiscardPending(g_micAudioPipe);
     if (!g_echoPipe->Start()) {
         g_echoEngaged.store(false, std::memory_order_release);
         EmitLifecycleEvent("echo_unavailable reason=pipeline_start_failed");
@@ -4414,7 +4705,7 @@ static void SaysoEchoDisengage() {
         g_outputChangeHandler = nullptr;
     }
     if (!g_devWatchUserStarted.load()) SaysoDevWatchStop();
-    MicSinkClear();
+    SaysoAudioPipeDiscardPending(g_micAudioPipe);
     EmitLifecycleEvent("echo_disengaged");
 }
 
@@ -4489,8 +4780,14 @@ NAN_METHOD(GetEchoCancellationStatus) {
         num(o, "refChunksDropped", (double)st.refChunksDropped);
         num(o, "concurrentPushDropped", (double)st.concurrentPushDropped);
     }
-    num(o, "sinkDelivered", (double)g_micSinkDelivered.load());
-    num(o, "sinkDropped", (double)g_micSinkDropped.load());
+    // Mic pipe totals since it was last opened. `delivered` is JS-thread-only, as is this method.
+    uint64_t sinkDropped = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_micAudioPipe.mutex);
+        sinkDropped = g_micAudioPipe.dropped;
+    }
+    num(o, "sinkDelivered", (double)g_micAudioPipe.delivered);
+    num(o, "sinkDropped", (double)sinkDropped);
     info.GetReturnValue().Set(o);
 }
 

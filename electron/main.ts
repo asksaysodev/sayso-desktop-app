@@ -18,6 +18,8 @@ import { nativeImage } from 'electron/common';
 import * as Sentry from '@sentry/electron/main';
 import sentryConfig from './sentry.config';
 import { WindowManager, type TrayMenuAnchor } from './utils/windowManager';
+import { WINDOW_CONFIG } from './utils/windowConfig';
+import { cornerResizeBounds } from './utils/cornerResize';
 import { loadRefreshToken, saveRefreshToken } from './utils/tokenStore';
 import { resetPermissionsIfCertChanged } from './utils/permissionsMigration';
 import { IS_MAC, IS_WINDOWS, ALLOW_VIBRANCY } from './utils/platform';
@@ -33,11 +35,18 @@ import type { AuthState } from './auth/AuthManager';
 import * as audioManager from './audio/audioManager';
 import * as permissions from './permissions/permissionsManager';
 import * as cacheStore from './store/cacheManager';
+import { callDetection, startMicActivityMonitor, stopMicActivityMonitor, isMicActivityMonitorRunning, type MicSession } from './callDetection/micActivityMonitor';
+import { initQuitConfirm, requestQuit } from './utils/quitConfirm';
+import { initCallPrompt, onCallCandidate, onCallEnded, showCallDetectedPrompt, hideCallDetectedPrompt, launchFromCallPrompt, setCallPromptHovered, onCallPromptShown, isCallPromptShowing, CALL_PROMPT_EXIT_MS } from './callDetection/callPrompt';
 import { removeLegacyCacheFiles } from './store/persistentStore';
 import { formatLogArgs } from './shared/redact';
 import { enforceLogRetention } from './utils/logRetention';
+import { noteCoachOpened, noteCoachClosed, getCoachOpener } from './utils/coachOpener';
+import type { CoachOpener } from './shared/cueLaunchSource';
 
 Sentry.init(sentryConfig);
+// Persisted into native minidump events too, so emulated installs are filterable (SAYSO-479).
+Sentry.setTag('arm64_translation', String(app.runningUnderARM64Translation));
 
 // Read lazily, never captured at module scope: loadEnvironmentVariables() runs
 // ~1100 lines below this point, so anything evaluated here sees an unset
@@ -137,11 +146,14 @@ function setAuthUser(user: AuthUser | null): void {
 }
 
 /**
- * The onboarding tour only has macOS scenery so far — the Windows version is
- * SAYSO-420. Skipping it here writes no status, so Windows accounts still get
- * the tour once this flips.
+ * Temporarily off on every platform: the tour animations still show the old
+ * coach widget. Skipping it here writes no status, so accounts that haven't seen
+ * the tour still get it once this flips.
+ *
+ * SAYSO-571 restores this to `!IS_WINDOWS`, not `true`: the tour only has macOS
+ * scenery so far (Windows version: SAYSO-422..426).
  */
-const ONBOARDING_TOUR_AVAILABLE = !IS_WINDOWS;
+const ONBOARDING_TOUR_AVAILABLE = false;
 
 /**
  * Whether the onboarding window should be opened for the current account.
@@ -387,10 +399,17 @@ async function loadAuthUserProfile(accessToken: string, email: string | undefine
 async function loadBootSession(accessToken: string, email: string | undefined): Promise<void> {
   const headers = { Authorization: `Bearer ${accessToken}` };
 
+  // A restored session never emits 'signed-in', so the monitor starts here too.
+  startMicActivityMonitor();
+
   void cacheStore.refreshKey('playbooks', accessToken)
     .catch((err) => cacheStore.reportCacheFailure('playbooks', err));
   void cacheStore.refreshKey('openLastUsed', accessToken)
     .catch((err) => cacheStore.reportCacheFailure('openLastUsed', err));
+  cacheStore.refreshKey('callDetectionPromptEnabled', accessToken).catch((err) => {
+    cacheStore.reportCacheFailure('callDetectionPromptEnabled', err);
+    cacheStore.scheduleRetry('callDetectionPromptEnabled');
+  });
 
   const [profileResult, fontSizeResult, featuresResult] = await Promise.allSettled([
     axios.get(`${backendBaseUrl()}/accounts/${email}`, { headers, timeout: 5000 }),
@@ -429,6 +448,7 @@ async function loadBootSession(accessToken: string, email: string | undefined): 
 authManager.on('signed-in', (state: AuthState) => {
   console.log('[AuthManager] signed-in:', state.user?.email);
   global.authAccessToken = state.accessToken;
+  startMicActivityMonitor();
   broadcastToAllWindows('auth:state', { user: state.user, isAuthenticated: state.isAuthenticated, accessToken: state.accessToken });
   if (state.accessToken) {
     // Load the account profile into global.authUser now, so the tray shows the
@@ -452,11 +472,16 @@ authManager.on('signed-in', (state: AuthState) => {
       .catch((err) => cacheStore.reportCacheFailure('playbooks', err));
     void cacheStore.refreshKey('openLastUsed', state.accessToken)
       .catch((err) => cacheStore.reportCacheFailure('openLastUsed', err));
+    cacheStore.refreshKey('callDetectionPromptEnabled', state.accessToken).catch((err) => {
+      cacheStore.reportCacheFailure('callDetectionPromptEnabled', err);
+      cacheStore.scheduleRetry('callDetectionPromptEnabled');
+    });
   }
 });
 
 authManager.on('signed-out', () => {
   console.log('[AuthManager] signed-out');
+  stopMicActivityMonitor();
   global.authAccessToken = null;
   global.authRefreshToken = null;
   setAuthUser(null);
@@ -487,11 +512,16 @@ authManager.on('token-refreshed', async (state: AuthState) => {
   // transiently at boot. Run the deferred profile/features/font-size fetch now.
   if (startupOfflinePending && state.isAuthenticated) {
     startupOfflinePending = false;
+    startMicActivityMonitor();
     console.log('[MAIN] Startup-offline recovery — fetching profile and features');
     void cacheStore.refreshKey('playbooks', state.accessToken!)
       .catch((err) => cacheStore.reportCacheFailure('playbooks', err));
     void cacheStore.refreshKey('openLastUsed', state.accessToken!)
       .catch((err) => cacheStore.reportCacheFailure('openLastUsed', err));
+    cacheStore.refreshKey('callDetectionPromptEnabled', state.accessToken!).catch((err) => {
+      cacheStore.reportCacheFailure('callDetectionPromptEnabled', err);
+      cacheStore.scheduleRetry('callDetectionPromptEnabled');
+    });
     const headers = { Authorization: `Bearer ${state.accessToken}` };
     const [profileResult, fontSizeResult, featuresResult] = await Promise.allSettled([
       axios.get(`${backendBaseUrl()}/accounts/${state.user?.email}`, { headers, timeout: 5000 }),
@@ -524,6 +554,7 @@ authManager.on('token-refreshed', async (state: AuthState) => {
 
 authManager.on('session-expired', () => {
   console.log('[AuthManager] session-expired');
+  stopMicActivityMonitor();
   global.authAccessToken = null;
   global.authRefreshToken = null;
   setAuthUser(null);
@@ -537,6 +568,53 @@ authManager.on('session-expired', () => {
   // windows so the user isn't left clicking around with broken auth
   tearDownSignedInWindows();
   createSplashWindow({ reason: 'session-expired' });
+});
+
+// Call detection (SAYSO-528). Monitor runs while signed in; the subscription is
+// checked per call because the profile can land after 'signed-in'. A candidate
+// shows the "Launch Sayso?" prompt (SAYSO-529, electron/callDetection/callPrompt.ts).
+// The "Meeting detection" setting (SAYSO-531) gates only the prompt, read from
+// the cache so a call never waits on the network; the monitor keeps running.
+const hasActiveSubscription = () => !!global.authUser && global.authUser.subscription_plan_id !== null;
+// No prompt during first-run setup (SAYSO-627). Live grants alone aren't enough:
+// they land before the splash's Continue / Quit and Reopen, so an open splash or
+// onboarding window still counts as setup.
+const isSetupComplete = () =>
+  permissions.isPermissionsComplete() && !isSplashWindowOpen() && !isOnboardingWindowOpen();
+
+initCallPrompt({
+  canPrompt: () =>
+    hasActiveSubscription()
+    && isSetupComplete()
+    && global.networkState !== 'reconnecting'
+    && cacheStore.getValue('callDetectionPromptEnabled'),
+  isCoachOpen: () => !!isCoachWindowOpen(),
+  isCueActive: () => audioManager.isCueActive(),
+  openWindow: () => createCallPromptWindow(),
+  closeWindow: (animate) => closeCallPromptWindow(animate),
+  promoteWindow: (reason) => promoteCallPromptWindow(reason === 'coach-opened'),
+});
+
+// Quit confirmation (SAYSO-613). "Call detection active" is the effective gate
+// for the prompt minus the network: reconnecting doesn't turn detection off.
+initQuitConfirm({
+  isCueActive: () => audioManager.isCueActive(),
+  isCallDetectionActive: () =>
+    isMicActivityMonitorRunning()
+    && hasActiveSubscription()
+    && isSetupComplete()
+    && !!cacheStore.getValue('callDetectionPromptEnabled'),
+  isQuitting: () => isAppQuitting,
+});
+
+callDetection.on('call-candidate', (session: MicSession) => {
+  console.log(`[CallDetection] call detected: ${session.appKey} (session ${session.id})`);
+  onCallCandidate(session);
+});
+
+callDetection.on('call-ended', (session: MicSession) => {
+  console.log(`[CallDetection] call ended: ${session.appKey} (session ${session.id})`);
+  onCallEnded(session);
 });
 
 let autoUpdater: import('electron-updater').AppUpdater | null = null;
@@ -806,10 +884,14 @@ function setupLogging() {
   // Then proceed with normal logging setup
   if (process.env.NODE_ENV === 'production') {
     const logDir = path.join(app.getPath('userData'), 'logs');
-    if (!fs.existsSync(logDir)) {
+    try {
       fs.mkdirSync(logDir, { recursive: true });
+    } catch (err) {
+      console.error('[MAIN] File logging disabled — cannot create log dir:', err);
+      Sentry.captureException(err, { tags: { log_setup: 'mkdir' }, extra: { logDir } });
+      return;
     }
-    
+
     const logFile = path.join(logDir, `sayso-${new Date().toISOString().split('T')[0]}.log`);
     
     // Redirect console.log to both console and file
@@ -934,6 +1016,12 @@ function isAppSettingsWindowOpen() {
 function isPlaybookWindowOpen() {
   return global.playbookWindow && !global.playbookWindow.isDestroyed();
 }
+function isSplashWindowOpen() {
+  return !!splashWindowInstance && !splashWindowInstance.isDestroyed();
+}
+function isOnboardingWindowOpen() {
+  return !!onboardingWindowInstance && !onboardingWindowInstance.isDestroyed();
+}
 
 /**
  * Releases everything that only makes sense while a user is signed in: the Cue
@@ -952,6 +1040,7 @@ function tearDownSignedInWindows(): void {
   // Stop the Cue reconnect loop (no valid token to reconnect with). The streamer
   // lives in audioManager now; this is the same shouldReconnect=false + stop(false).
   audioManager.stopCueForSessionExpired();
+  hideCallDetectedPrompt('signed-out');
   if (isCoachWindowOpen()) global.coachWindow!.close();
   if (isPlaybookWindowOpen()) global.playbookWindow!.close();
   closeOnboardingWindowForSignOut();
@@ -1250,6 +1339,13 @@ function handleLauncherActivation() {
     console.log('[MAIN] launcher activation — tray menu just closed by this click, leaving it closed');
     return;
   }
+  // A boot glyph that never loaded leaves no tray to anchor the menu to. The
+  // click is the user asking for it, so try once more (SAYSO-550).
+  if (!registerTray()) {
+    console.log('[MAIN] launcher activation — no tray, focusing existing window');
+    focusExistingWindow();
+    return;
+  }
   console.log('[MAIN] launcher activation — opening tray menu');
   showTrayMenu('tray');
 }
@@ -1263,26 +1359,52 @@ function handleLauncherActivation() {
  * default dark) taskbar, so Windows gets its own pre-coloured pair and picks
  * between them from the taskbar theme.
  */
-function createTrayIcon(useWhiteGlyph: boolean): Electron.NativeImage | null {
+function getTrayIconPath(useWhiteGlyph: boolean): string {
   const stagingPrefix = IS_STAGING ? 'staging-' : '';
   const trayIconFile = IS_WINDOWS && useWhiteGlyph
     ? `${stagingPrefix}tray-icon44-white.png`
     : `${stagingPrefix}tray-icon44Template.png`;
-  const iconPath = getAssetPath(trayIconFile);
+  return getAssetPath(trayIconFile);
+}
 
+function createTrayIcon(iconPath: string): Electron.NativeImage | null {
   let icon = nativeImage.createFromPath(iconPath);
-
-  if (icon.isEmpty()) {
-    console.error('Tray icon failed to load! Icon is empty.');
-    Sentry.captureMessage('Tray icon failed to load - icon is empty', 'error');
-    return null;
-  }
+  if (icon.isEmpty()) return null;
 
   const size = IS_WINDOWS ? 16 : 19;
   icon = icon.resize({ width: size, height: size });
   if (IS_MAC) icon.setTemplateImage(true);
 
   return icon;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * What was on disk when a tray glyph decoded empty — tells a missing file
+ * (bad package, mid-update swap) apart from a present-but-unreadable one
+ * (AV lock, truncated write) (SAYSO-550).
+ */
+function describeTrayIconFile(iconPath: string) {
+  let sizeBytes: number;
+  try {
+    sizeBytes = fs.statSync(iconPath).size;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return { iconPath, exists: code !== 'ENOENT' && code !== 'ENOTDIR', statError: code };
+  }
+  try {
+    const header = Buffer.alloc(PNG_SIGNATURE.length);
+    const fd = fs.openSync(iconPath, 'r');
+    try {
+      fs.readSync(fd, header, 0, header.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { iconPath, exists: true, sizeBytes, pngSignature: header.equals(PNG_SIGNATURE) };
+  } catch (err) {
+    return { iconPath, exists: true, sizeBytes, readError: (err as NodeJS.ErrnoException).code };
+  }
 }
 
 /**
@@ -1294,18 +1416,65 @@ async function refreshWindowsTrayIcon() {
   const taskbarIsLight = await isWindowsTaskbarLight();
   if (!tray || tray.isDestroyed()) return;
 
-  const icon = createTrayIcon(!taskbarIsLight);
-  if (icon) tray.setImage(icon);
+  const iconPath = getTrayIconPath(!taskbarIsLight);
+  const icon = createTrayIcon(iconPath);
+  if (icon) {
+    tray.setImage(icon);
+    return;
+  }
+  // The current glyph stays up, but it was picked for the other taskbar theme
+  // and can be near-invisible on this one, so it still warrants an event.
+  console.warn('[MAIN] Tray icon repaint skipped, icon is empty:', iconPath);
+  Sentry.captureMessage('Tray icon failed to load - icon is empty', {
+    level: 'warning',
+    tags: { 'tray.caller': 'theme-refresh' },
+    extra: describeTrayIconFile(iconPath),
+  });
+}
+
+// A boot-time glyph that decodes empty is usually transient (an update still
+// swapping resources, AV holding the file), and without it there is no tray at
+// all, so retry before giving up. A launcher click retries again after that.
+const TRAY_ICON_BOOT_RETRY_DELAYS_MS = [2000, 5000];
+
+/**
+ * Builds the tray at boot, retrying on the schedule above and reporting once
+ * every attempt has come up empty.
+ */
+function registerTrayIconMenu(attempt = 0) {
+  if (isAppQuitting || registerTray()) return;
+
+  const retryDelay = TRAY_ICON_BOOT_RETRY_DELAYS_MS[attempt];
+  if (retryDelay !== undefined) {
+    console.warn(`[MAIN] Tray icon is empty, retrying in ${retryDelay}ms`);
+    setTimeout(() => registerTrayIconMenu(attempt + 1), retryDelay);
+    return;
+  }
+  console.error('[MAIN] Tray icon failed to load, no tray until a launcher click');
+  Sentry.captureMessage('Tray icon failed to load - icon is empty', {
+    level: 'error',
+    tags: { 'tray.caller': 'boot' },
+    extra: {
+      attempts: attempt + 1,
+      icon: describeTrayIconFile(getTrayIconPath(true)),
+      ...(IS_WINDOWS && { fallbackIcon: describeTrayIconFile(getTrayIconPath(false)) }),
+    },
+  });
 }
 
 /**
- * Registers the tray icon and sets up click handlers
+ * Creates the tray icon and sets up click handlers. Returns false, with no
+ * tray, when neither glyph loads.
  */
-function registerTrayIconMenu() {
+function registerTray(): boolean {
+  if (tray && !tray.isDestroyed()) return true;
+
   // Assume a dark taskbar (the Windows 11 default) so the first paint is right
-  // in the common case; the async theme read below corrects a light one.
-  const icon = createTrayIcon(true);
-  if (!icon) return;
+  // in the common case; the async theme read below corrects a light one. That
+  // repaint also corrects the fallback glyph, used when the white one is gone.
+  const icon = createTrayIcon(getTrayIconPath(true))
+    ?? (IS_WINDOWS ? createTrayIcon(getTrayIconPath(false)) : null);
+  if (!icon) return false;
 
   tray = new Tray(icon);
   if (tray) {
@@ -1333,6 +1502,7 @@ function registerTrayIconMenu() {
       }
     });
   }
+  return true;
 }
 
 /**
@@ -1357,7 +1527,7 @@ const shortcuts = [
       if (isCoachWindowOpen()) {
         global.coachWindow?.close();
       } else {
-        createCoachWindow();
+        createCoachWindow('shortcut');
         sendToOnboardingWindow('onboarding:coach-opened');
       }
     },
@@ -1449,6 +1619,12 @@ async function stopAndPersistCueSession(reason: string): Promise<void> {
     });
     console.log(`[MAIN] ${reason}: cue session ${sessionId} stopped and persisted`);
   } catch (err: any) {
+    // 404 = the session already ended server-side (e.g. expired while the Mac
+    // slept) — nothing left to persist, and not a failure (SAYSO-532).
+    if (err?.response?.status === 404) {
+      console.log(`[MAIN] ${reason}: cue session ${sessionId} already ended server-side`);
+      return;
+    }
     console.warn(`[MAIN] ${reason}: cue stop failed —`, err?.message);
     if (!isTransientNetworkError(err)) Sentry.captureException(err);
   }
@@ -1511,11 +1687,24 @@ app.commandLine.appendSwitch('enable-media-stream');
 app.commandLine.appendSwitch('enable-usermedia-screen-capturing');
 app.commandLine.appendSwitch('allow-running-insecure-content');
 app.commandLine.appendSwitch('disable-web-security');
-app.commandLine.appendSwitch('disable-features', 'VizDisplayCompositor');
 
-// <<< Disable hardware acceleration >>>
-// This can fix GPU process crashes on some systems
-// app.disableHardwareAcceleration();
+// x64 build emulated on Windows ARM (Snapdragon/Adreno): the translated GPU
+// process can crash through every Chromium fallback mode, which then
+// LOG(FATAL)s the whole app (SAYSO-479). Software rendering is plenty for our
+// UI. Gated on IS_WINDOWS: an x64 Mac build under Rosetta also reports true.
+if (IS_WINDOWS && app.runningUnderARM64Translation) app.disableHardwareAcceleration();
+
+// Sentry's ChildProcess integration only breadcrumbs a GPU 'crashed'/'oom' exit;
+// report it so the fallback cycle before a fatal GPU teardown is visible.
+app.on('child-process-gone', (_event, details) => {
+  if (details.type !== 'GPU' || details.reason === 'clean-exit') return;
+  Sentry.captureMessage(`GPU process gone: ${details.reason}`, {
+    level: 'warning',
+    tags: { 'gpu.exit_reason': details.reason },
+    extra: { exitCode: details.exitCode, gpuFeatureStatus: app.getGPUFeatureStatus() },
+  });
+});
+
 app.setAsDefaultProtocolClient('sayso');
 
 // Handle creating/removing shortcuts on Windows when installing/uninstalling.
@@ -1543,6 +1732,8 @@ const isDev = !app.isPackaged;
 
 // Keep track of window instances
 let splashWindowInstance: BrowserWindowType | null = null;
+// Set when splash-login-success closes the splash: it runs the post-permissions steps itself.
+let splashFinishHandled = false;
 
 // --- Splash Window (Auth / Loading Screen) ---
 const createSplashWindow = (opts: { logout?: boolean; reason?: 'session-expired' } | boolean = {}) => {
@@ -1600,7 +1791,18 @@ const createSplashWindow = (opts: { logout?: boolean; reason?: 'session-expired'
   }
 
   splashWindow.on('closed', () => {
+    const finishedByRenderer = splashFinishHandled;
+    splashFinishHandled = false;
     splashWindowInstance = null;
+    // The tap-backend upgrade screen ends with a "Done" button that just closes the window (or the user
+    // closes it by hand), so splash-login-success never runs. When boot found permissions
+    // incomplete it deferred the post-permissions steps to that IPC, so run them here instead.
+    if (finishedByRenderer || isAppQuitting) return;
+    if (!authManager.getState().isAuthenticated || !permissions.isPermissionsComplete()) return;
+    void runPostSplashSteps().then((openOnboarding) => {
+      console.log('[MAIN] splash closed by user after permissions — opening onboarding:', openOnboarding);
+      if (openOnboarding && !isAppQuitting) createOnboardingWindow();
+    });
   });
 };
 
@@ -1631,7 +1833,7 @@ let pendingLaunchCoach = false;
 
 function openCoachFromProtocol() {
   if (!isCoachWindowOpen()) {
-    createCoachWindow();
+    createCoachWindow('web_app');
   } else {
     global.coachWindow?.focus();
   }
@@ -1823,6 +2025,31 @@ app.whenReady().then(async () => {
   if (!enforceApplicationsFolderLocation()) return;
 
   if (IS_WINDOWS) Menu.setApplicationMenu(null);
+  // macOS: Electron's default menu, except ⌘Q goes through the quit
+  // confirmation (SAYSO-613). Edit keeps the clipboard accelerators, View the
+  // ⌥⌘I DevTools toggle.
+  if (IS_MAC) {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      {
+        label: app.name,
+        submenu: [
+          { role: 'about' },
+          { type: 'separator' },
+          { role: 'services' },
+          { type: 'separator' },
+          { role: 'hide' },
+          { role: 'hideOthers' },
+          { role: 'unhide' },
+          { type: 'separator' },
+          { label: `Quit ${app.name}`, accelerator: 'Command+Q', click: () => { void requestQuit(); } },
+        ],
+      },
+      { role: 'fileMenu' },
+      { role: 'editMenu' },
+      { role: 'viewMenu' },
+      { role: 'windowMenu' },
+    ]));
+  }
 
   // Rehome any Run value written under the pre-AUMID name (see launchAtLogin.ts).
   // Must run before the settings window can read the toggle, and it is cheap.
@@ -1991,6 +2218,9 @@ app.on('before-quit', async (event: Event) => {
 
   // Force cleanup of all audio capture before quitting
   await audioManager.cleanupAllAudioCapture();
+  stopMicActivityMonitor();
+  closeCallPromptWindow(false);
+  if (closingCallPromptWindow && !closingCallPromptWindow.isDestroyed()) closingCallPromptWindow.close();
   unregisterGlobalShortcuts();
 });
 
@@ -2161,7 +2391,9 @@ ipcMain.handle('auth:get-state', () => {
 const WEB_APP_URL = 'https://app.asksayso.com/';
 
 /**
- * Opens the web app in the browser with the user already signed in, on the dashboard.
+ * Opens the web app in the browser with the user already signed in: on the dashboard,
+ * or on Subscription for page 'subscription' (SAYSO-547). Renderers name a page, never
+ * a URL or path: the result carries a sign-in token.
  *
  * Lives in main rather than the tray because the token must not have to cross into a
  * renderer for this, because main reads the live session instead of a captured React
@@ -2179,8 +2411,9 @@ const WEB_APP_URL = 'https://app.asksayso.com/';
  * Every path opens the page. Landing on the login screen is worse than being signed in
  * and far better than a click that does nothing.
  */
-ipcMain.handle('auth:open-web-app', async () => {
-  const openPlain = () => shell.openExternal(WEB_APP_URL);
+ipcMain.handle('auth:open-web-app', async (_event, page?: unknown) => {
+  const url = page === 'subscription' ? `${WEB_APP_URL}subscription` : WEB_APP_URL;
+  const openPlain = () => shell.openExternal(url);
 
   if (global.networkState === 'reconnecting') {
     openPlain();
@@ -2208,7 +2441,7 @@ ipcMain.handle('auth:open-web-app', async () => {
       return;
     }
 
-    shell.openExternal(`${WEB_APP_URL}#token_hash=${encodeURIComponent(tokenHash)}`);
+    shell.openExternal(`${url}#token_hash=${encodeURIComponent(tokenHash)}`);
   } catch (err: any) {
     // A blip or a 5xx is expected state, not a bug worth a Sentry event.
     if (!isTransientNetworkError(err)) Sentry.captureException(err);
@@ -2307,27 +2540,91 @@ ipcMain.handle('get-app-settings-window-open-state', () => {
     return isAppSettingsWindowOpen();
 })
 
-// Handler for opening coach window — checks mic permission first; if missing, opens splash for permissions flow.
-// Classification: universal (the mic pre-flight gate is platform-dispatched via the permissions provider).
-ipcMain.on('open-coach-window', async () => {
+// Opens the coach window on a user action — checks mic permission first; if missing, opens splash for permissions flow.
+// Focuses the coach instead if it's already open. Shared by the tray and the call prompt.
+async function openCoachWindowFromUser(opener: CoachOpener): Promise<void> {
   if (global.networkState === 'reconnecting') return;
-  // Mic-only gate, routed through the permissions provider (isMicGranted avoids
-  // the screen-recording preflight this handler doesn't need). Fail closed: any
-  // provider error routes to the splash/permissions flow rather than silently
-  // leaving the coach window unopened.
-  let micGranted = false;
-  try {
-    micGranted = await permissions.isMicGranted();
-  } catch (e) {
-    console.error('[MAIN] open-coach-window: mic permission check failed:', e);
-    Sentry.captureException(e);
+  if (isCoachWindowOpen()) {
+    global.coachWindow!.focus();
+    sendToOnboardingWindow('onboarding:coach-opened');
+    return;
   }
-  if (!micGranted) {
+  if (!(await isMicGrantedForCoach())) {
     createSplashWindow();
     return;
   }
-  createCoachWindow();
+  createCoachWindow(opener);
   sendToOnboardingWindow('onboarding:coach-opened');
+}
+
+// Mic-only gate, routed through the permissions provider (isMicGranted avoids
+// the screen-recording preflight the coach doesn't need). Fail closed: any
+// provider error routes the caller to the splash/permissions flow rather than
+// silently leaving the coach unopened.
+async function isMicGrantedForCoach(): Promise<boolean> {
+  try {
+    return await permissions.isMicGranted();
+  } catch (e) {
+    console.error('[MAIN] coach mic permission check failed:', e);
+    Sentry.captureException(e);
+    return false;
+  }
+}
+
+// Classification: universal (the mic pre-flight gate is platform-dispatched via the permissions provider).
+ipcMain.on('open-coach-window', () => {
+  // Sent by the tray menu only.
+  void openCoachWindowFromUser('tray');
+});
+
+// Call-detected prompt (SAYSO-529). Classification: universal.
+// Only the current prompt counts, not one still sliding out.
+const isCallPromptSender = (event: { sender: Electron.WebContents }) => event.sender === callPromptWindow?.webContents;
+// A lead pill was picked. Same gates as opening the coach from the tray
+// (online, mic); on success the window is already the coach when this
+// resolves, and its renderer starts the session. False: not launched (offline,
+// no mic, or the prompt timed out or was promoted meanwhile); the renderer asks
+// coach:get-mode which view to show.
+ipcMain.handle('call-prompt:launch', async (event) => {
+  if (!isCallPromptSender(event)) return false;
+  if (global.networkState === 'reconnecting') return false;
+  if (!(await isMicGrantedForCoach())) {
+    // Only if this prompt is still the one up: it may have timed out meanwhile
+    if (isCallPromptSender(event)) {
+      hideCallDetectedPrompt('no-mic');
+      createSplashWindow();
+    }
+    return false;
+  }
+  // Re-checked after the await: a newer prompt may have replaced this one
+  if (!isCallPromptSender(event) || !launchFromCallPrompt()) return false;
+  noteCoachOpened('call_prompt');
+  sendToOnboardingWindow('onboarding:coach-opened');
+  return true;
+});
+// How the open coach was opened, sent with each new Cue session (SAYSO-696).
+ipcMain.handle('coach:get-opener', () => getCoachOpener());
+// Which view the coach window's renderer should show: 'prompt' while it's the
+// prompt, 'coach' once promoted. Asked on mount and after a launch that didn't
+// go through, so a missed call-prompt:promoted can't leave it on the prompt.
+ipcMain.handle('coach:get-mode', (event) => (isCallPromptSender(event) ? 'prompt' : 'coach'));
+ipcMain.on('call-prompt:dismiss', (event) => {
+  if (!isCallPromptSender(event)) return;
+  hideCallDetectedPrompt('dismiss');
+});
+ipcMain.on('call-prompt:hover', (event, hovered: boolean) => {
+  if (!isCallPromptSender(event)) return;
+  setCallPromptHovered(hovered === true);
+  // macOS: clicks pass through the transparent part of the window (the shadow
+  // room around the pill) until the pointer is over the pill itself. Not on
+  // Windows: turning click-through off there fires a synthetic mouseleave,
+  // which turns it back on, so a click always lands on the app behind.
+  if (IS_MAC) callPromptWindow?.setIgnoreMouseEvents(hovered !== true, { forward: true });
+});
+// Dev-only trigger from the tray; no-op in packaged builds.
+ipcMain.on('dev:show-call-prompt', () => {
+  if (app.isPackaged) return;
+  showCallDetectedPrompt({ id: `dev-${Date.now()}`, appKey: 'dev', startedAt: Date.now() });
 });
 ipcMain.on('close-coach-window', () => {
   if (global.coachWindow && !global.coachWindow.isDestroyed()) {
@@ -2443,7 +2740,9 @@ ipcMain.on('complete-onboarding', (_event) => {
 });
 
 // Handler for the splash window to signal successful login — closes splash, then opens onboarding if needed
-ipcMain.on('splash-login-success', async () => {
+// Steps owed once the splash is done (signed in, permissions complete). Returns whether the
+// onboarding tour should open.
+async function runPostSplashSteps(): Promise<boolean> {
   // Wait for the sign-in profile fetch so the gate reads a fresh
   // onboarding_status rather than a stale `false` from before login.
   await authUserReady;
@@ -2451,18 +2750,27 @@ ipcMain.on('splash-login-success', async () => {
   // otherwise only replay on a launch that happens to go through silent auth,
   // leaving the pending file to sit in userData indefinitely. SAYSO-338.
   replayPendingOnboardingStatus();
-  const openOnboarding = shouldOpenOnboarding();
-  console.log('[MAIN] splash-login-success — profile:', global.authUser ? 'present' : 'missing', '| opening onboarding:', openOnboarding);
+  return shouldOpenOnboarding();
+}
 
+// `openCoach` (the permissions screen's "Launch Coach"): open the coach after the splash closes,
+// unless the onboarding tour is due, in which case the tour opens instead and leads to the coach
+// itself. Opening both put the tour and the coach on screen together.
+ipcMain.on('splash-login-success', async (_event: Electron.IpcMainEvent, opts?: { openCoach?: boolean }) => {
+  const openOnboarding = await runPostSplashSteps();
+  const openCoach = !openOnboarding && !!opts?.openCoach;
+  console.log('[MAIN] splash-login-success — profile:', global.authUser ? 'present' : 'missing', '| opening onboarding:', openOnboarding, '| opening coach:', openCoach);
+
+  const next = () => {
+    if (openOnboarding) createOnboardingWindow();
+    else if (openCoach) void openCoachWindowFromUser('other');
+  };
   if (splashWindowInstance && !splashWindowInstance.isDestroyed()) {
-    splashWindowInstance.once('closed', () => {
-      if (openOnboarding) {
-        createOnboardingWindow();
-      }
-    });
+    splashFinishHandled = true;
+    splashWindowInstance.once('closed', next);
     splashWindowInstance.close();
-  } else if (openOnboarding) {
-    createOnboardingWindow();
+  } else {
+    next();
   }
 });
 
@@ -2524,9 +2832,9 @@ ipcMain.on('set-tray-menu-height', (_event: Electron.IpcMainEvent, height: numbe
   trayMenuWindow.setBounds({ x, y, width: TRAY_MENU_WIDTH, height: target });
 });
 
-// Handler for quitting the app
+// Tray → Quit. Confirms first (SAYSO-613).
 ipcMain.on('quit-app', () => {
-  app.quit();
+  void requestQuit();
 });
 
 // --- Coach Settings Window ---
@@ -2627,7 +2935,15 @@ const createAppSettingsWindow = (tab?: string, source: 'coach' | 'independent' =
       ? `http://localhost:5173/app-settings-window.html${tabParam}`
       : `file://${path.join(__dirname, '../dist/app-settings-window.html')}${tabParam}`;
 
+    // Closed before the page finished loading (double-clicked toggle, or Coach
+    // closed) rejects loadURL with ERR_FAILED — expected, not a failure. The
+    // rejection lands while the window is still tearing down, so isDestroyed()
+    // alone is still false then (SAYSO-503 didn't hold); 'close' fires as soon as
+    // close() is called, before the rejection (SAYSO-581).
+    let closing = false;
+    appSettingsWindow.once('close', () => { closing = true; });
     appSettingsWindow.loadURL(appSettingsUrl).catch((err: Error) => {
+        if (closing || appSettingsWindow.isDestroyed() || appSettingsWindow.webContents.isDestroyed()) return;
         Sentry.captureException(err);
     });
     broadcastAppSettingsWindowState(true);
@@ -2640,7 +2956,9 @@ const createAppSettingsWindow = (tab?: string, source: 'coach' | 'independent' =
 }
 
 // --- Coach Window (Sales Coach Interface) ---
-const createCoachWindow = () => {
+// `opener` is recorded only when a coach actually appears (SAYSO-696): an already-open coach
+// keeps the opener it has.
+const createCoachWindow = (opener: CoachOpener) => {
   if (global.coachWindow && !global.coachWindow.isDestroyed()) {
     if (isDev) {
       console.log('Coach window already exists and is not destroyed, returning...');
@@ -2651,52 +2969,79 @@ const createCoachWindow = () => {
   if (global.coachWindow && global.coachWindow.isDestroyed()) {
     global.coachWindow = null;
   }
-  
-  const preloadScriptPath = path.join(__dirname, 'preload.js');
-  
+
+  // The prompt (SAYSO-566) is the coach window in its prompt state: it becomes
+  // the coach rather than a second window opening next to it.
+  if (isCallPromptShowing()) {
+    noteCoachOpened(opener);
+    hideCallDetectedPrompt('coach-opened');
+    return;
+  }
+
+  noteCoachOpened(opener);
   const windowConfig = WindowManager.getCoachWindowConfig();
   
   const coachWindow = new BrowserWindow({
     ...windowConfig,
     icon: getAssetPath('icon.icns'),
-    webPreferences: {
-      preload: preloadScriptPath,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      enableBlinkFeatures: 'MediaDevices,MediaStream,WebRTC',
-      // permissions: ['media', 'microphone'], 'permissions' does not exist in type 'WebPreferences'.
-      allowRunningInsecureContent: false,
-      experimentalFeatures: false
-    },
+    webPreferences: getCoachWebPreferences(),
   });
 
+  coachWindow.loadURL(getCoachWindowUrl());
+  
+  if (isDev) {
+    // coachWindow.webContents.openDevTools();
+  }
+
+  adoptCoachWindow(coachWindow);
+
+  if (isDev) {
+    console.log('Coach window created successfully at position:', { x: windowConfig.x, y: windowConfig.y });
+  }
+};
+
+function getCoachWebPreferences(): Electron.WebPreferences {
+  return {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    webSecurity: true,
+    enableBlinkFeatures: 'MediaDevices,MediaStream,WebRTC',
+    // permissions: ['media', 'microphone'], 'permissions' does not exist in type 'WebPreferences'.
+    allowRunningInsecureContent: false,
+    experimentalFeatures: false
+  };
+}
+
+// dev vs prod URL for the coach window (the HTML that bootstraps src/coachWindow/index.tsx).
+// mode=prompt starts it in its prompt state (SAYSO-566).
+function getCoachWindowUrl(mode?: 'prompt'): string {
+  const query = `?fontSize=${cacheStore.getValue('fontSize')}${mode ? `&mode=${mode}` : ''}`;
+  return isDev
+    ? `http://localhost:5173/coach-window.html${query}`
+    : `file://${path.join(__dirname, '../dist/coach-window.html')}${query}`;
+}
+
+// Makes `win` the coach window: a freshly created one, or the prompt window
+// once it's promoted.
+function adoptCoachWindow(coachWindow: BrowserWindowType): void {
   global.coachWindow = coachWindow;
 
   if (IS_MAC) {
     coachWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   }
 
-  // dev vs prod URL for the coach window (use the HTML that bootstraps src/coachWindow/index.jsx)
-  const coachUrl = isDev
-    ? `http://localhost:5173/coach-window.html?fontSize=${cacheStore.getValue('fontSize')}`
-    : `file://${path.join(__dirname, '../dist/coach-window.html')}?fontSize=${cacheStore.getValue('fontSize')}`;
-
-  coachWindow.loadURL(coachUrl);
-  
-  if (isDev) {
-    // coachWindow.webContents.openDevTools();
-  }
-
   coachWindow.on('closed', async () => {
-    if (isDev) {
-      console.log('Coach window closed event fired, cleaning up reference');
+    // Before the await below, so a coach reopened meanwhile keeps its own
+    // opener and its own reference: only clear the reference if it's still
+    // this window.
+    noteCoachClosed();
+    if (global.coachWindow === coachWindow) {
+      global.coachWindow = null;
     }
 
     // Force cleanup of all audio capture when coach window closes
     await audioManager.cleanupAllAudioCapture();
-
-    global.coachWindow = null;
 
     // Close Settings/Playbooks windows that were opened from Coach
     if (global.appSettingsWindowSource === 'coach' && isAppSettingsWindowOpen()) {
@@ -2709,12 +3054,102 @@ const createCoachWindow = () => {
     updateTrayMenu();
   });
 
-  if (isDev) {
-    console.log('Coach window created successfully at position:', { x: windowConfig.x, y: windowConfig.y });
+  updateTrayMenu();
+}
+
+// --- Call-detected prompt (SAYSO-529, SAYSO-566) ---
+// The coach window in its prompt state. Created on show; on dismiss/timeout it's
+// destroyed, on launch it becomes the coach (promoteCallPromptWindow).
+// callPrompt.ts owns when; this only owns the window.
+let callPromptWindow: BrowserWindowType | null = null;
+// A window playing its exit. Kept apart from callPromptWindow so a new prompt
+// can open meanwhile and its 'closed' isn't read as an outside dismiss.
+let closingCallPromptWindow: BrowserWindowType | null = null;
+
+function createCallPromptWindow(): void {
+  if (callPromptWindow && !callPromptWindow.isDestroyed()) return;
+
+  const win = new BrowserWindow({
+    ...WindowManager.getCallPromptWindowConfig(),
+    icon: getAssetPath('icon.icns'),
+    webPreferences: getCoachWebPreferences(),
+  });
+  callPromptWindow = win;
+  // macOS: click-through until the pointer reaches the pill; forward keeps the
+  // mouse moves coming so the renderer still sees it arrive (call-prompt:hover).
+  // Windows stays clickable throughout, see the call-prompt:hover handler.
+  if (IS_MAC) win.setIgnoreMouseEvents(true, { forward: true });
+
+  // Above full-screen apps (a full-screen browser call) without taking focus
+  win.setAlwaysOnTop(true, 'screen-saver');
+  if (IS_MAC) {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   }
 
-  updateTrayMenu();
-};
+  win.loadURL(getCoachWindowUrl('prompt'));
+
+  win.once('ready-to-show', () => {
+    // Not if it was hidden while loading: it's closing
+    if (callPromptWindow !== win || win.isDestroyed()) return;
+    win.showInactive();
+    onCallPromptShown();
+  });
+  win.on('closed', () => {
+    // Still referenced = closed from outside callPrompt.ts; treat as a dismiss
+    // so the controller doesn't think a prompt is still up.
+    if (callPromptWindow === win) {
+      callPromptWindow = null;
+      hideCallDetectedPrompt('dismiss');
+    }
+  });
+}
+
+function closeCallPromptWindow(animate: boolean): void {
+  const win = callPromptWindow;
+  callPromptWindow = null;
+  if (!win || win.isDestroyed()) return;
+  if (!animate) {
+    win.close();
+    return;
+  }
+
+  win.webContents.send('call-prompt:exit');
+  closingCallPromptWindow = win;
+  // Closes whether or not the renderer animated (reduced motion, not loaded yet)
+  setTimeout(() => {
+    if (!win.isDestroyed()) win.close();
+    if (closingCallPromptWindow === win) closingCallPromptWindow = null;
+  }, CALL_PROMPT_EXIT_MS + 50);
+}
+
+// The prompt becomes the coach in place: same window, so no second one opens
+// and the renderer swaps its prompt view for the coach's. focus: the coach was
+// opened (tray, onboarding), so it gets the keyboard like any opened coach; a
+// launch leaves it on the call.
+function promoteCallPromptWindow(focus: boolean): void {
+  const win = callPromptWindow;
+  callPromptWindow = null;
+  if (!win || win.isDestroyed()) return;
+
+  win.setIgnoreMouseEvents(false);
+  win.setFocusable(true);
+  win.setAlwaysOnTop(true);
+  win.setSkipTaskbar(IS_WINDOWS);
+  adoptCoachWindow(win);
+  win.webContents.send('call-prompt:promoted');
+
+  // Promoted before its page loaded: the prompt's own ready-to-show no longer
+  // shows it (it's not the prompt any more), so show it here once it's ready
+  if (!win.isVisible()) {
+    win.once('ready-to-show', () => {
+      if (win.isDestroyed()) return;
+      if (focus) win.show();
+      else win.showInactive();
+    });
+  } else if (focus) {
+    win.focus();
+  }
+}
 
 // Update the resize handler to use WindowManager
 ipcMain.on('resize-coach-window', (event: Electron.IpcMainInvokeEvent, width: number, height: number) => {
@@ -2823,6 +3258,38 @@ ipcMain.on('set-playbook-window-position', (_event: Electron.IpcMainInvokeEvent,
   }
 });
 
+// Bottom-right resize handle (SAYSO-646). Native resize on this frameless,
+// transparent window only catches the thin edge, and Electron can't start a
+// native resize from a DOM region, so the renderer reports the drag and main
+// sizes the window. The cursor is read here, in screen DIPs, rather than
+// trusting renderer coordinates, so mixed-DPI setups on Windows stay right.
+let playbookResizeDrag: { bounds: Electron.Rectangle; cursor: Electron.Point; workArea: Electron.Rectangle } | null = null;
+
+ipcMain.on('playbook-resize-start', () => {
+  if (!isPlaybookWindowOpen()) return;
+  const bounds = global.playbookWindow!.getBounds();
+  playbookResizeDrag = {
+    bounds,
+    cursor: electronScreen.getCursorScreenPoint(),
+    workArea: electronScreen.getDisplayMatching(bounds).workArea,
+  };
+});
+
+ipcMain.on('playbook-resize-move', () => {
+  if (!playbookResizeDrag || !isPlaybookWindowOpen()) return;
+  global.playbookWindow!.setBounds(cornerResizeBounds(
+    playbookResizeDrag.bounds,
+    playbookResizeDrag.cursor,
+    electronScreen.getCursorScreenPoint(),
+    { width: WINDOW_CONFIG.PLAYBOOK.MIN_WIDTH, height: WINDOW_CONFIG.PLAYBOOK.MIN_HEIGHT },
+    playbookResizeDrag.workArea,
+  ));
+});
+
+ipcMain.on('playbook-resize-end', () => {
+  playbookResizeDrag = null;
+});
+
 // --- Playbooks + open_last_used, now held by the cache store ---
 //
 // Both used to be hand-rolled here: an in-memory global, a three-function
@@ -2851,6 +3318,15 @@ ipcMain.on('set-open-last-used-cache', (_event, openLastUsed: boolean) => {
   // 'user' would add is a generation bump. Split the senders if it ever gets
   // one.
   cacheStore.setValue('openLastUsed', openLastUsed, 'server');
+});
+
+// "Meeting detection" from Settings (SAYSO-531), sent only after the POST
+// succeeded, so a value the server has accepted. Recording it as a user write
+// stands the retry ladder down and drops any fetch still in flight for this
+// key. Turning it off also closes a prompt that's already up.
+ipcMain.on('set-call-detection-prompt-enabled-cache', (_event, enabled: boolean) => {
+  cacheStore.setValue('callDetectionPromptEnabled', enabled, 'user');
+  if (enabled === false) hideCallDetectedPrompt('disabled');
 });
 
 ipcMain.handle('get-open-last-used-cache', () => {

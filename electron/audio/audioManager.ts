@@ -1,10 +1,12 @@
-import { app, ipcMain } from 'electron';
+import { app, ipcMain, powerMonitor } from 'electron';
 import * as Sentry from '@sentry/electron/main';
 
 import { isTransientNetworkError } from '../utils/transientErrors';
 import type { IAudioProvider, AudioFormat, SystemAudioBackend, SystemAudioPermissionState, EchoCancellationMode } from './IAudioProvider';
 import * as cacheStore from '../store/cacheManager';
-import { collectMicDiagnostics, installMicDiagnosticsListeners } from './micDiagnostics';
+import { collectMicDiagnostics, installMicDiagnosticsListeners, type MicStartOrigin } from './micDiagnostics';
+import { createMicStarter, MIC_START_MAX_ATTEMPTS, type MicStartAttemptsResult } from './micStartRetry';
+import { createNewInputDetector } from './micStallIdle';
 
 // recorder + audioStreamer are CommonJS modules. Require them LAZILY (not at
 // module top): recorder.ts eagerly pulls in the native audio chain
@@ -43,7 +45,7 @@ let cueStopInFlight: Promise<{ success: boolean; error?: string; deduped?: boole
 
 /** Serialize start-cue: overlapping invokes (double-click, renderer retry) dedupe onto the same
  *  in-flight start instead of interleaving through its multi-await body (SAYSO-355). */
-let cueStartInFlight: Promise<{ success: boolean; error?: string; sessionId?: string; mic?: boolean; screen?: boolean }> | null = null;
+let cueStartInFlight: Promise<{ success: boolean; error?: string; sessionId?: string; mic?: boolean; screen?: boolean; audio?: SystemAudioPermissionState | null }> | null = null;
 
 /** Per-session telemetry: chunks + bytes forwarded from native callbacks into AudioStreamer, plus
  *  signal levels (SAYSO-428) — byte counts alone read "healthy" for a mic that streams silence. */
@@ -76,9 +78,10 @@ let cuePreviousTeardownAtMs = 0;
  *  agent merely listening. The floor has to sit below a real quiet room or this cries wolf on the
  *  agent listening through a long prospect monologue, which is routine on a sales call. It also
  *  only alerts when the call itself has audio, so a pause with nobody talking never fires it.
- *  Logs + reports to Sentry only: the coach-window banner was removed in SAYSO-468 because this floor
- *  is miscalibrated for Windows drivers that zero silence (−100 to −165 dBFS on a working mic), so it
- *  fired whenever the agent listened for 20s. Detection stays as data for the redesign (SAYSO-458). */
+ *  Logs only: the coach-window banner was removed in SAYSO-468 and the mid-session Sentry events after
+ *  that, because this floor is miscalibrated for Windows drivers that zero silence (−100 to −165 dBFS
+ *  on a working mic), so it fires whenever the agent listens. The teardown no-speech event is the
+ *  Sentry signal for a dead mic. Detection stays as data for the redesign (SAYSO-458). */
 const CUE_MIC_SILENCE_FLOOR_DB = -80;
 const CUE_PROSPECT_SPEECH_DB = -50;
 // 20s, not 10s: an AirPods test session logged 8.4s of sub-floor blocks purely from the agent
@@ -93,15 +96,11 @@ function emptyCueMicSilence() {
     lastProspectSpeechMs: 0,
     lastProspectRmsDb: -120,
     alerted: false,
-    reported: false,
-    recoveryReported: false,
+    everAlerted: false,
     lastSilentTotalMs: null as number | null,
   };
 }
 let cueMicSilence = emptyCueMicSilence();
-/** Recovery event gate. The alert still fires whenever a Windows user listens for 30s (drivers zero a
- *  working mic between words), so a shorter silence ending is just the user talking again. */
-const CUE_MIC_RECOVERY_REPORT_MIN_MS = 60000;
 const CUE_SILENT_SESSION_MIN_AUDIO_MS = 60000;
 /** Teardown event gate: the session's loudest mic sample never reached this. A silent *fraction*
  *  can't be the gate — Windows drivers zero a working mic between words, so every listen-heavy call
@@ -118,16 +117,42 @@ let micRecoveryFailedReportedThisSession = false;
 
 /** SAYSO-353: mid-session mic-stall watchdog — see startCueMicStallWatchdog. */
 const CUE_MIC_STALL_CHECK_MS = 8000;
+/** SAYSO-383: native starts one stall episode may spend before the watchdog gives up and tells the
+ *  user. An episode ends when user chunks advance again, or with a wake from sleep. */
+const CUE_MIC_STALL_MAX_RESTARTS = 3;
 let cueMicStallTimer: ReturnType<typeof setInterval> | null = null;
 let cueMicStallLastUserChunks = 0;
 let cueMicStallRecovering = false;
+let cueMicStallRestarts = 0;
+let cueMicStallEpisodeStartedAtMs = 0;
+let cueMicStallGaveUp = false;
+/** Outlives cueMicStallGaveUp across a wake, so returning audio still clears the Reset banner. */
+let cueMicStallBannerShown = false;
+
+/** SAYSO-383: the watchdog must not restart the mic while the Mac sleeps. Timers still fire in dark
+ *  wakes with no `resume` (Bryson 09-02: 9 restart storms in one sleep; Sheldon 10-22: 4 engine
+ *  rebuilds 53s into a sleep). */
+let systemAsleep = false;
+let screenLocked = false;
+let cueMicStallGraceUntilMs = 0;
+/** A missed `resume` must not disable the watchdog forever: input after the pause means awake. */
+const cueMicStallInput = createNewInputDetector(() => powerMonitor.getSystemIdleTime());
+
+/** Shared by every JS mic start so retries never multiply and never land <1s apart (SAYSO-383). */
+const micStarter = createMicStarter();
 
 /** Onboarding-window notifier, injected via registerCueIpc. Used by stopCue(). */
 let notifyOnboarding: (channel: string) => void = () => {};
 
 /** Dependencies injected by main so this module stays free of window/permission internals. */
 export interface CueIpcDeps {
-  checkOSPermissionsGranted: () => Promise<{ granted: boolean; mic: boolean; screen: boolean }>;
+  checkOSPermissionsGranted: () => Promise<{
+    granted: boolean;
+    mic: boolean;
+    screen: boolean;
+    systemAudio?: SystemAudioPermissionState | null;
+    systemAudioFallback?: boolean;
+  }>;
   createSplashWindow: () => void;
   sendToOnboardingWindow: (channel: string) => void;
 }
@@ -137,6 +162,7 @@ export interface CueIpcDeps {
 /** Load the platform audio provider. Call once, after logging is configured. */
 export function initAudioProvider(): void {
   installMicDiagnosticsListeners();
+  installCueMicStallPowerListeners();
   try {
     provider = require('./index').default;
     // Native lifecycle diagnostics (SAYSO-355): route to console so the prod file logger captures
@@ -378,17 +404,7 @@ function trackCueUserLevel(sessionId: string, buffer: Buffer, format: AudioForma
     if (cueMicSilence.alerted) {
       cueMicSilence.alerted = false;
       cueMicSilence.lastSilentTotalMs = silentTotalMs;
-      const restored = { sessionId, silentTotalMs, rmsDb: Number(rmsDb.toFixed(1)) };
-      console.log('[Cue] Microphone signal restored', restored);
-      if (
-        cueMicSilence.reported &&
-        !cueMicSilence.recoveryReported &&
-        silentTotalMs !== null &&
-        silentTotalMs >= CUE_MIC_RECOVERY_REPORT_MIN_MS
-      ) {
-        cueMicSilence.recoveryReported = true;
-        void reportCueMicRecovered(restored, summarizeCueLevelStats(cueCaptureStats, now));
-      }
+      console.log('[Cue] Microphone signal restored', { sessionId, silentTotalMs, rmsDb: Number(rmsDb.toFixed(1)) });
     }
     return;
   }
@@ -400,7 +416,8 @@ function trackCueUserLevel(sessionId: string, buffer: Buffer, format: AudioForma
   if (silentForMs < CUE_MIC_SILENT_ALERT_MS || !callHasAudio || cueMicSilence.alerted) return;
 
   cueMicSilence.alerted = true; // once per silent stretch; cleared when the signal comes back
-  const details = {
+  cueMicSilence.everAlerted = true; // sticky for the session: the teardown event's mic_silence_alerted tag
+  console.warn('[Cue] Microphone is delivering buffers but no signal while the call has audio', {
     sessionId,
     silentForMs,
     rmsDb: Number(rmsDb.toFixed(1)),
@@ -410,57 +427,15 @@ function trackCueUserLevel(sessionId: string, buffer: Buffer, format: AudioForma
     sampleRate: format.sampleRate,
     channels: format.channels,
     bitDepth: format.bitDepth,
-  };
-  console.warn('[Cue] Microphone is delivering buffers but no signal while the call has audio', details);
-  if (!cueMicSilence.reported) {
-    // Once per session — the warning logs on every silent stretch, the Sentry event doesn't.
-    // Latch before the async report, so a buffer arriving during the snapshot can't double-fire.
-    cueMicSilence.reported = true;
-    void reportCueMicSilence(details, summarizeCueLevelStats(cueCaptureStats, now));
-  }
+  });
 }
 
 // ─── Mic silence reporting (SAYSO-459) ────────────────────────────────────────
-// Native device reads happen only here — at alert, recovery and a qualifying teardown — never per
-// buffer. Callers pass plain copies of session state: start-cue reassigns cueCaptureStats and
-// cueMicSilence, so nothing below may read module state after an await. Never throws.
+// Native device reads happen only here, at a qualifying teardown, never per buffer. Callers pass
+// plain copies of session state: start-cue reassigns cueCaptureStats and cueMicSilence, so nothing
+// below may read module state after an await. Never throws.
 
 type CueSessionSummary = ReturnType<typeof summarizeCueLevelStats>;
-
-async function reportCueMicSilence(details: Record<string, unknown> & { sessionId: string }, session: CueSessionSummary) {
-  try {
-    const diagnostics = await collectMicDiagnostics(provider, { origin: 'silence_alert', sessionId: details.sessionId });
-    console.warn('[Cue] Microphone silence diagnostics', { sessionId: details.sessionId, diagnostics: diagnostics.summary });
-    Sentry.captureMessage('[Cue] Microphone delivering silence mid-session', {
-      level: 'warning',
-      tags: { ...diagnostics.tags, mic_sample_rate: String(details.sampleRate), mic_channels: String(details.channels) },
-      extra: { ...details, cue_session: session, ...diagnostics.extra },
-    });
-  } catch (error) {
-    console.error('[Cue] Failed to report mic silence:', error);
-  }
-}
-
-async function reportCueMicRecovered(
-  restored: { sessionId: string; silentTotalMs: number | null; rmsDb: number },
-  session: CueSessionSummary,
-) {
-  try {
-    const diagnostics = await collectMicDiagnostics(provider, { origin: 'silence_recovered', sessionId: restored.sessionId });
-    Sentry.captureMessage('[Cue] Microphone signal restored after silence', {
-      level: 'info',
-      tags: diagnostics.tags,
-      extra: {
-        ...restored,
-        silentAfterAlertMs: restored.silentTotalMs !== null ? restored.silentTotalMs - CUE_MIC_SILENT_ALERT_MS : null,
-        cue_session: session,
-        ...diagnostics.extra,
-      },
-    });
-  } catch (error) {
-    console.error('[Cue] Failed to report mic recovery:', error);
-  }
-}
 
 function bucketSilentFraction(fraction: number): string {
   if (fraction >= 0.95) return '95_100';
@@ -500,7 +475,7 @@ async function reportCueSilentSession(
         mic_silent_bucket: bucketSilentFraction(fraction),
         mic_user_peak_bucket: bucketUserPeak(session.userPeakDb),
         mic_ended_silent: String(silence.silentSinceMs !== null),
-        mic_silence_alerted: String(silence.reported),
+        mic_silence_alerted: String(silence.everAlerted),
       },
       extra: { sessionId, lastSilentTotalMs: silence.lastSilentTotalMs, cue_session: session, ...diagnostics.extra },
     });
@@ -554,7 +529,66 @@ function formatCueLevelStats(s: CueSessionSummary): string {
   );
 }
 
-// ─── Mid-session mic-stall watchdog (SAYSO-353) ───────────────────────────────
+// ─── Mic start with retry (SAYSO-383) ─────────────────────────────────────────
+
+/**
+ * Start the user mic for `sessionId` through the shared backoff. Per-attempt failures only log; the
+ * final failure is reported once here, tagged with the attempt count, and comes back marked
+ * `__cueStreamingReported` so start-cue's catch doesn't report it again.
+ */
+async function startCueUserMic(
+  sessionId: string,
+  streamingCallback: (buffer: Buffer, format: unknown) => void,
+  origin: MicStartOrigin,
+  maxAttempts: number,
+): Promise<MicStartAttemptsResult> {
+  const result = await micStarter.startWithBackoff({
+    start: () => getRecorder().startUserStreaming({ streamingCallback, origin, sessionId, report: false }),
+    isCurrent: () => !!cueAudioStreamer && cueAudioStreamer.sessionId === sessionId,
+    maxAttempts,
+    onAttemptFailed: (attempt, error: any, retryInMs) => {
+      console.warn(`[Cue] Mic start attempt ${attempt}/${maxAttempts} failed (${error?.micStartReason ?? error?.message})` +
+        (retryInMs !== null ? ` — retrying in ${retryInMs}ms` : ''), { sessionId, origin });
+    },
+  });
+
+  if (result.ok) {
+    if (result.attempts > 1) console.warn(`[Cue] Mic started on attempt ${result.attempts}`, { sessionId, origin });
+    return result;
+  }
+  if (result.abandoned) {
+    console.warn('[Cue] Mic start abandoned — session changed between attempts', { sessionId, origin, attempts: result.attempts });
+    return result;
+  }
+
+  const error: any = result.error ?? new Error('Failed to start microphone capture');
+  const diagnostics = await collectMicDiagnostics(provider, { origin, sessionId });
+  console.warn(`[Cue] Mic start failed after ${result.attempts} attempt(s): ${diagnostics.summary}`);
+  Sentry.captureException(error, {
+    tags: {
+      ...(error.micStartReason ? { mic_start_reason: error.micStartReason } : {}),
+      mic_start_attempts: String(result.attempts),
+      ...diagnostics.tags,
+    },
+    extra: diagnostics.extra,
+  });
+  error.__cueStreamingReported = true;
+  return { ...result, error };
+}
+
+/** The error start-cue throws when the mic never came up. */
+function cueMicStartError(result: MicStartAttemptsResult): Error {
+  if (result.abandoned) {
+    // The user stopped (or reset) mid-retry — not a failure worth a Sentry event. The message is
+    // the code the renderer sees (CUE_START_CANCELLED in src/utils/errorReporting.ts).
+    const error: any = new Error('cue_start_cancelled');
+    error.__cueStreamingReported = true;
+    return error;
+  }
+  return result.error as Error;
+}
+
+// ─── Mid-session mic-stall watchdog (SAYSO-353, SAYSO-383) ────────────────────
 
 function clearCueMicStallWatchdog() {
   if (cueMicStallTimer) {
@@ -563,18 +597,111 @@ function clearCueMicStallWatchdog() {
   }
   cueMicStallLastUserChunks = 0;
   cueMicStallRecovering = false;
+  resetCueMicStallEpisode();
+  cueMicStallBannerShown = false;
+  cueMicStallGraceUntilMs = 0;
+}
+
+/** A fresh stall episode: full restart budget, not given up. The banner flag is each caller's call. */
+function resetCueMicStallEpisode(): void {
+  cueMicStallRestarts = 0;
+  cueMicStallEpisodeStartedAtMs = 0;
+  cueMicStallGaveUp = false;
+}
+
+function installCueMicStallPowerListeners(): void {
+  const pause = (why: string) => () => {
+    if (why === 'suspend') systemAsleep = true;
+    else screenLocked = true;
+    cueMicStallInput.baseline();
+    if (cueMicStallTimer) console.warn(`[Cue] Mic stall watchdog paused (${why})`);
+  };
+  const unpause = (why: string) => () => {
+    if (why === 'resume') systemAsleep = false;
+    else screenLocked = false;
+    rebaselineCueMicStall(why, why === 'resume');
+  };
+  powerMonitor.on('suspend', pause('suspend'));
+  powerMonitor.on('lock-screen', pause('lock-screen'));
+  powerMonitor.on('resume', unpause('resume'));
+  powerMonitor.on('unlock-screen', unpause('unlock-screen'));
+}
+
+/**
+ * After a wake or unlock, chunks may have stopped while paused — judge a stall only from here, one
+ * full check later. After a sleep, restarts spent before it say nothing about the mic now, so it is a
+ * fresh episode. A lock doesn't stop the mic, so it keeps the budget: otherwise every lock/unlock on
+ * a dead mic would buy 3 more restarts and another pair of Sentry events. A restart already in
+ * flight owns its episode, so a wake during it leaves the budget alone.
+ */
+function rebaselineCueMicStall(why: string, afterSleep: boolean): void {
+  if (!cueMicStallTimer) return;
+  cueMicStallLastUserChunks = cueCaptureStats.userChunks;
+  cueMicStallGraceUntilMs = Date.now() + CUE_MIC_STALL_CHECK_MS;
+  if (afterSleep && !cueMicStallRecovering) resetCueMicStallEpisode();
+  console.warn(`[Cue] Mic stall watchdog resumed (${why}); next stall check after grace`);
+}
+
+function isCueMicStallPaused(): boolean {
+  if (!systemAsleep && !screenLocked) return false;
+  // Nobody types in a dark wake. New input means we're awake and missed the resume/unlock event.
+  if (cueMicStallInput.sawNewInput()) {
+    const wasAsleep = systemAsleep;
+    systemAsleep = false;
+    screenLocked = false;
+    rebaselineCueMicStall('user_active', wasAsleep);
+    return true; // the grace period starts now
+  }
+  return true;
+}
+
+/** Restart budget spent and the mic is still silent: stop trying, report, tell the user. Once per episode. */
+async function giveUpCueMicStall(sessionId: string): Promise<void> {
+  cueMicStallGaveUp = true;
+  cueMicStallBannerShown = true;
+  const lastChunkAtMs = cueCaptureStats.userLastChunkAtMs;
+  const diagnostics = await collectMicDiagnostics(provider, {
+    origin: 'watchdog',
+    sessionId,
+    msSinceLastUserChunk: lastChunkAtMs > 0 ? Date.now() - lastChunkAtMs : null,
+  });
+  const timing = diagnostics.extra.mic_timing as { secondsSinceResume: number | null } | undefined;
+  console.error(`[Cue] Mic stall watchdog gave up after ${cueMicStallRestarts} restart(s): ${diagnostics.summary}`, { sessionId });
+  Sentry.captureMessage('[Cue] Mic stall watchdog gave up — user audio lost', {
+    level: 'error',
+    tags: {
+      mic_stall_restarts: String(cueMicStallRestarts),
+      mic_seconds_since_resume: String(timing?.secondsSinceResume ?? 'never'),
+      ...diagnostics.tags,
+    },
+    extra: {
+      ...diagnostics.extra,
+      mic_stall_episode_ms: cueMicStallEpisodeStartedAtMs > 0 ? Date.now() - cueMicStallEpisodeStartedAtMs : null,
+    },
+  });
+  try {
+    if (global.coachWindow && !global.coachWindow.isDestroyed()) {
+      global.coachWindow.webContents.send('cue-mic-recovery-failed');
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 /**
  * Continuous check, distinct from the one-shot low-audio/warmup checks above: if userChunks
- * stops advancing for ~CUE_MIC_STALL_CHECK_MS while a session is active, attempt one
- * stop/start cycle. This is a JS-side safety net and cross-check on top of the native backoff
- * recovery (SaysoScheduleMicRouteRecoveryRetry in audio_device_manager.mm), not the primary
- * recovery path — the native side already retries for up to ~30s on its own before this would
- * even see a stall long enough to trigger.
+ * stops advancing for ~CUE_MIC_STALL_CHECK_MS while a session is active, restart the mic. A stall
+ * episode gets CUE_MIC_STALL_MAX_RESTARTS native starts in total, on the shared backoff; then the
+ * watchdog reports once, shows the Reset banner and goes quiet until audio returns or the Mac wakes
+ * from a sleep, which starts a fresh episode. Paused while the Mac sleeps or the screen is locked. This is a JS-side safety net on top of the native backoff
+ * recovery (SaysoScheduleMicRouteRecoveryRetry in audio_device_manager.mm), not the primary path.
  */
 function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer: Buffer, format: unknown) => void) {
   clearCueMicStallWatchdog();
+  // Starting a session proves the machine is awake and unlocked. A pause left over from a missed
+  // resume/unlock event must not carry into it: the strict input check might never lift it.
+  systemAsleep = false;
+  screenLocked = false;
   cueMicStallLastUserChunks = cueCaptureStats.userChunks;
 
   cueMicStallTimer = setInterval(async () => {
@@ -587,8 +714,23 @@ function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer:
     const current = cueCaptureStats.userChunks;
     if (current > cueMicStallLastUserChunks) {
       cueMicStallLastUserChunks = current;
+      if (cueMicStallRestarts > 0 || cueMicStallBannerShown) {
+        console.warn(`[Cue] User audio flowing again after ${cueMicStallRestarts} watchdog restart(s)`, { sessionId });
+        // Clears the banner only when it's still the mic-recovery one (see CoachWindowMain).
+        if (cueMicStallBannerShown && global.coachWindow && !global.coachWindow.isDestroyed()) {
+          global.coachWindow.webContents.send('cue-mic-recovery-succeeded');
+        }
+      }
+      resetCueMicStallEpisode();
+      cueMicStallBannerShown = false;
       return;
     }
+
+    if (isCueMicStallPaused() || Date.now() < cueMicStallGraceUntilMs) {
+      cueMicStallLastUserChunks = current;
+      return;
+    }
+    if (cueMicStallGaveUp) return;
 
     // SAYSO-353: native's own backoff recovery may already be mid-retry for this exact stall —
     // its cumulative backoff can reach several seconds by the time this 8s check fires. Stepping
@@ -608,27 +750,50 @@ function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer:
 
     cueMicStallRecovering = true;
     try {
-      // SAYSO-431: snapshot BEFORE the stop/start below — afterwards it would describe our own restart.
-      const lastChunkAtMs = cueCaptureStats.userLastChunkAtMs;
-      const diagnostics = await collectMicDiagnostics(provider, {
-        origin: 'watchdog',
-        sessionId,
-        msSinceLastUserChunk: lastChunkAtMs > 0 ? Date.now() - lastChunkAtMs : null,
-      });
-      // The snapshot can take up to its timeout; a Stop (or a new session) in that window owns the mic now.
-      if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
-      console.warn('[Cue] User audio stalled — no new chunks in', CUE_MIC_STALL_CHECK_MS, 'ms, attempting one restart', {
-        sessionId,
-        diagnostics: diagnostics.summary,
-      });
-      Sentry.captureMessage('[Cue] User audio stall detected mid-session', {
-        level: 'warning',
-        tags: diagnostics.tags,
-        extra: diagnostics.extra,
-      });
+      // A restart that "succeeded" but still delivers nothing has spent its budget too (Nate 09-16).
+      if (cueMicStallRestarts >= CUE_MIC_STALL_MAX_RESTARTS) {
+        await giveUpCueMicStall(sessionId);
+        return;
+      }
+
+      if (cueMicStallRestarts === 0) {
+        // One AE event per episode, not one per tick. SAYSO-431: snapshot BEFORE the stop/start
+        // below — afterwards it would describe our own restart.
+        cueMicStallEpisodeStartedAtMs = Date.now();
+        const lastChunkAtMs = cueCaptureStats.userLastChunkAtMs;
+        const diagnostics = await collectMicDiagnostics(provider, {
+          origin: 'watchdog',
+          sessionId,
+          msSinceLastUserChunk: lastChunkAtMs > 0 ? Date.now() - lastChunkAtMs : null,
+        });
+        // The snapshot can take up to its timeout; a Stop (or a new session) in that window owns the mic now.
+        if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
+        console.warn('[Cue] User audio stalled — no new chunks in', CUE_MIC_STALL_CHECK_MS, 'ms, restarting mic', {
+          sessionId,
+          diagnostics: diagnostics.summary,
+        });
+        Sentry.captureMessage('[Cue] User audio stall detected mid-session', {
+          level: 'warning',
+          tags: diagnostics.tags,
+          extra: diagnostics.extra,
+        });
+      } else {
+        console.warn(`[Cue] User audio still stalled after ${cueMicStallRestarts} restart(s) — restarting again`, { sessionId });
+      }
+
       await getRecorder().stopUserStreaming();
       if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
-      await getRecorder().startUserStreaming({ streamingCallback, origin: 'watchdog', sessionId });
+      const result = await startCueUserMic(
+        sessionId,
+        streamingCallback,
+        'watchdog',
+        CUE_MIC_STALL_MAX_RESTARTS - cueMicStallRestarts,
+      );
+      if (result.abandoned) return;
+      cueMicStallRestarts += result.attempts;
+      if (!result.ok && cueMicStallRestarts >= CUE_MIC_STALL_MAX_RESTARTS) {
+        await giveUpCueMicStall(sessionId);
+      }
     } catch (error) {
       console.error('[Cue] Error restarting user streaming after stall:', error);
       Sentry.captureException(error);
@@ -668,7 +833,9 @@ async function ensureCueUserMicDeliversJsChunks(
   });
   await getRecorder().stopUserStreaming();
   if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
-  await getRecorder().startUserStreaming({ streamingCallback, origin: 'delivery_check', sessionId });
+  // One attempt, but through the shared starter so it keeps the 1s gap after the start just made.
+  const result = await startCueUserMic(sessionId, streamingCallback, 'delivery_check', 1);
+  if (!result.ok) throw cueMicStartError(result);
   await waitForCueUserChunks(sessionId, CUE_MIC_JS_RESTART_WAIT_MS);
 }
 
@@ -803,7 +970,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       const result = await cueStartInFlight;
       return { ...result, deduped: true };
     }
-    const startWork = (async (): Promise<{ success: boolean; error?: string; sessionId?: string; mic?: boolean; screen?: boolean }> => {
+    const startWork = (async (): Promise<{ success: boolean; error?: string; sessionId?: string; mic?: boolean; screen?: boolean; audio?: SystemAudioPermissionState | null }> => {
     try {
       if (!token) {
         throw new Error('Token is required');
@@ -825,7 +992,24 @@ export function registerCueIpc(deps: CueIpcDeps): void {
         console.warn('[Cue] OS permissions not granted — mic:', permsCheck.mic, 'screen:', permsCheck.screen);
         // Surface the splash window; PostAuthRedirect sees permissions are incomplete and routes to /permissions.
         createSplashWindow();
-        return { success: false, error: 'permissions_denied', mic: permsCheck.mic, screen: permsCheck.screen };
+        return {
+          success: false,
+          error: 'permissions_denied',
+          mic: permsCheck.mic,
+          screen: permsCheck.screen,
+          audio: permsCheck.systemAudio ?? null,
+        };
+      }
+      // S-3: Read once here and carried to the prospect start below, so a grant mid-start can't
+      // flip it halfway.
+      const forceScreenCaptureKitThisSession = !!permsCheck.systemAudioFallback;
+      if (forceScreenCaptureKitThisSession) {
+        console.log(`[Cue] backend_fallback reason=audio_${permsCheck.systemAudio} — ScreenCaptureKit for this session`);
+        Sentry.addBreadcrumb({
+          category: 'cue',
+          message: 'system audio backend fallback to ScreenCaptureKit',
+          data: { systemAudio: permsCheck.systemAudio },
+        });
       }
 
       if (cueStopInFlight) {
@@ -945,7 +1129,10 @@ export function registerCueIpc(deps: CueIpcDeps): void {
           cueAudioStreamer.addUserAudio(buffer, format);
         }
       };
-      await getRecorder().startUserStreaming({ streamingCallback: cueUserStreamingCallback, origin: 'user', sessionId });
+      // SAYSO-383: retry a cold-start failure instead of surfacing it on the first native refusal.
+      // Happy path (first attempt works) adds no delay.
+      const micStart = await startCueUserMic(sessionId, cueUserStreamingCallback, 'user', MIC_START_MAX_ATTEMPTS);
+      if (!micStart.ok) throw cueMicStartError(micStart);
       await ensureCueUserMicDeliversJsChunks(sessionId, cueUserStreamingCallback);
 
       if (!provider) {
@@ -957,6 +1144,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       }
 
       await provider.startProspectStreaming({
+        forceScreenCaptureKit: forceScreenCaptureKitThisSession,
         streamingCallback: (buffer: Buffer, format: AudioFormat) => {
           if (cueAudioStreamer) {
             cueCaptureStats.prospectChunks += 1;

@@ -4,6 +4,8 @@ import type { AxiosError } from 'axios';
 const TRANSIENT_AXIOS_CODES = new Set(['ERR_NETWORK', 'ERR_EMPTY_RESPONSE', 'ECONNABORTED']);
 
 export const CUE_PERMISSIONS_DENIED = 'permissions_denied';
+/** SAYSO-383: the user stopped or reset while main was still retrying the mic. */
+export const CUE_START_CANCELLED = 'cue_start_cancelled';
 
 /**
  * Carries the `error` string returned by the main-process `start-cue` handler,
@@ -62,7 +64,11 @@ export function isTransientApiError(error: unknown): boolean {
     const err = error as AxiosError | undefined;
     if (err?.code && TRANSIENT_AXIOS_CODES.has(err.code)) return true;
     const status = err?.response?.status;
-    return status === 502 || status === 503 || status === 504;
+    // 522/524: Cloudflare timed out reaching the origin — same set as main's
+    // isTransientUpstreamStatus, minus 429, 529 and 618 (SAYSO-524). 529 and 618
+    // are GitHub/release-CDN codes; the renderer only talks to our own API, which
+    // never sends them, so they stay out rather than mask something unexpected.
+    return status === 502 || status === 503 || status === 504 || status === 522 || status === 524;
 }
 
 /**
@@ -84,7 +90,7 @@ export function isAuthTeardownError(error: unknown): boolean {
 
 /**
  * A 402 from `POST /cue/session/new`: the org is out of minutes, its subscription
- * is inactive, or the user's team hit its hour cap (server middleware/hasMinutes.js,
+ * is inactive or paused, or the user's team hit its hour cap (server middleware/hasMinutes.js,
  * hasTeamHours.js). An account's billing state, not a bug — the fix is an admin
  * topping up, so reporting it only adds Sentry noise.
  */
@@ -101,15 +107,21 @@ export const isCuePermissionsDeniedError = (error: unknown): boolean => (
     error instanceof CueStartError && error.code === CUE_PERMISSIONS_DENIED
 );
 
+/** The user cancelled a start that was still retrying the mic — their own action, not a failure. */
+export const isCueStartCancelledError = (error: unknown): boolean => (
+    error instanceof CueStartError && error.code === CUE_START_CANCELLED
+);
+
 /**
- * Single entry point for coach-window error reporting. Swallows the four classes
+ * Single entry point for coach-window error reporting. Swallows the five classes
  * of failure that are expected state rather than bugs — OS permissions denied,
- * transient network loss, post-logout auth teardown, and billing refusals — and
- * reports the rest.
+ * a start the user cancelled, transient network loss, post-logout auth teardown,
+ * and billing refusals — and reports the rest.
  */
 export const reportCoachError = (error: unknown): void => {
     if (
         isCuePermissionsDeniedError(error) ||
+        isCueStartCancelledError(error) ||
         isTransientApiError(error) ||
         isAuthTeardownError(error) ||
         isBillingRefusalError(error)

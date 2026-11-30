@@ -1,11 +1,24 @@
 import { create } from 'zustand';
 import { v4 } from 'uuid';
+import { isAxiosError } from 'axios';
 import { cue_startStreaming, cue_stopStreaming } from '../coachWindow/services/cueService';
 import { cue_removeExpired, cue_removeTooOld, cue_sortByPriority } from '../coachWindow/helpers/cueQueueHelpers';
-import { CUE_STOP_MESSAGE, cueBillingRefusalMessage, cueStartErrorMessage } from '../coachWindow/helpers/cueErrorMessage';
+import { CUE_STOP_MESSAGE, cueBillingRefusal, cueStartErrorMessage, isSubscriptionRefusal } from '../coachWindow/helpers/cueErrorMessage';
 import apiClient from '../config/axios';
+import { getAccountProfile } from '@/utils/getAccountProfile';
 import { CoachFeature, CoachWindowStore, EnabledFeature, LpmamData } from '@/types/store/coachWindowStore';
+import type { CoachOpener } from '@/types/cueLaunchSource';
 import { Prospect } from '@/types/coach';
+
+// How this coach window was opened, asked fresh at each start since main owns it (SAYSO-696).
+// Never blocks a start: a failed ask sends 'other'.
+async function getCoachOpener(): Promise<CoachOpener> {
+    try {
+        return (await window.electron?.ipcRenderer?.invoke('coach:get-opener')) ?? 'other';
+    } catch {
+        return 'other';
+    }
+}
 
 export const CUE_CONFIG = {
     /** Display duration of the toast */
@@ -43,6 +56,7 @@ const CUE_INITIAL_STATE = {
 const getInitialSharedState = () => ({
     isCoachActive: false,
     isCoachLoading: false,
+    isCoachStarting: false,
     callDurationInSeconds: 0,
     sessionData: null,
     error: null,
@@ -55,6 +69,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
     // ========== SHARED STATE ========== //
     isCoachActive: false,
     isCoachLoading: false,
+    isCoachStarting: false,
     callDurationInSeconds: 0,
     sessionData: null,
     coachFeature: 'cue',
@@ -166,24 +181,31 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
         cue: { ...state.cue, leadType }
     })),
 
-    cue_createNewSession: async (leadType) => {
+    cue_createNewSession: async (leadType, launch) => {
         try {
             const payload = {
                 data: {
-                    leadType
+                    leadType,
+                    launchSource: launch.launchSource,
+                    ...(launch.resetFromSessionId && { resetFromSessionId: launch.resetFromSessionId }),
                 }
             };
             const response = await apiClient.post('/cue/session/new', payload);
             return response.data;
         } catch (error: any) {
-            const msg = cueBillingRefusalMessage(error) ?? error.response?.data?.error ?? error.message ?? 'Failed to start session. Please try again.';
-			set({ error: msg });
+            const account = isSubscriptionRefusal(error) ? await getAccountProfile() : null;
+            const refusal = cueBillingRefusal(error, account);
+            set({
+                error: refusal ?? {
+                    message: error.response?.data?.error ?? error.message ?? 'Failed to start session. Please try again.',
+                },
+            });
 			throw error;
         }
     },
 
     cue_handleStartCue: async () => {
-        set({ isCoachLoading: true, error: null });
+        set({ isCoachLoading: true, isCoachStarting: true, error: null });
 
         try {
             const currentLeadType = get().cue.leadType;
@@ -198,7 +220,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
                 throw new Error('Scenario must be either "buyer" or "seller"');
             }
 
-            const sessionData = await get().cue_createNewSession(currentLeadType);
+            const sessionData = await get().cue_createNewSession(currentLeadType, { launchSource: await getCoachOpener() });
 
             if (!sessionData || !sessionData.sessionId) {
                 throw new Error('Failed to create new cue session');
@@ -230,11 +252,11 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
             console.error('Error starting cue:', err);
             if (!get().error) {
                 const message = cueStartErrorMessage(err);
-                if (message) set({ error: message });
+                if (message) set({ error: { message } });
             }
             throw err;
         } finally {
-            set({ isCoachLoading: false })
+            set({ isCoachLoading: false, isCoachStarting: false })
         }
     },
 
@@ -250,7 +272,13 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
 
 			await cue_stopStreaming();
 			const sessionData = await get().cue_stopSession(sessionId);
-			if(!sessionData || !sessionData.session) {
+			if(sessionData === null) {
+				// Already gone server-side — nothing left to stop, so this is a clean stop.
+				get().cue_resetStates();
+				get().clearError();
+				return;
+			}
+			if(!sessionData.session) {
 				throw new Error('Failed to stop cue session');
 			}
             set({ sessionData, isCoachActive: false });
@@ -261,7 +289,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
         } catch (error) {
             console.error('Error stopping cue:', error);
             get().cue_resetStates();
-            set({ error: CUE_STOP_MESSAGE });
+            set({ error: { message: CUE_STOP_MESSAGE } });
             throw error;
         } finally {
 			set({ isCoachLoading: false })
@@ -296,6 +324,13 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
             const response = await apiClient.post(`/cue/session/stop/${sessionId}`);
             return response.data;
         } catch (error) {
+            // 404 = the Redis session is gone (expired while the Mac slept, or
+            // already stopped). The session has ended, which is all a stop wants
+            // (SAYSO-532).
+            if (isAxiosError(error) && error.response?.status === 404) {
+                console.warn(`Cue session ${sessionId} already ended server-side`);
+                return null;
+            }
             console.error('Error stopping cue session:', error);
             throw error;
         }
@@ -317,8 +352,9 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
 
         // Clear any stale banner (e.g. SAYSO-353's mic-recovery-failed notice, which tells the
         // user to click this exact button) — mirrors cue_handleStartCue clearing error at the
-        // start of its own attempt, not just on success.
-        set({ error: null, cue: { ...get().cue, isResettingCueSession: true, isInsightsLayoutOpen: false, enabledFeatures: ['cue'] as EnabledFeature[] } });
+        // start of its own attempt, not just on success. enabledFeatures stays as it is: the
+        // toolbar keeps its controls through a reset, disabled meanwhile (SAYSO-566).
+        set({ error: null, cue: { ...get().cue, isResettingCueSession: true, isInsightsLayoutOpen: false } });
 
         try {
             const currentLeadType = get().cue.leadType;
@@ -342,7 +378,11 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
                 }
             })
 
-            const newSessionData = await get().cue_createNewSession(currentLeadType);
+            // With nothing to replace (e.g. a reset retried after a failed one), it's a plain
+            // start from this window, so it keeps the window's opener.
+            const newSessionData = await get().cue_createNewSession(currentLeadType, sessionId
+                ? { launchSource: 'reset', resetFromSessionId: sessionId }
+                : { launchSource: await getCoachOpener() });
 
             if (!newSessionData || !newSessionData.sessionId) {
                 throw new Error('Failed to create new cue session');

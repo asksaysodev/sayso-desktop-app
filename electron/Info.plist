@@ -5,6 +5,6 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>We need access to your microphone for audio calls</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>We need access to system audio to create multi-output devices for call recording</string>
+    <string>Sayso uses your system audio to guide you in real time.</string>
 </dict>
 </plist>    

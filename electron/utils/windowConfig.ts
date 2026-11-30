@@ -8,7 +8,7 @@ const WINDOW_CONFIG = {
     MIN_HEIGHT: 45,
     MAX_HEIGHT: 1400,
     OFFSET_Y: 80, 
-    OFFSET_X: 100, 
+    OFFSET_X: 40, 
     FRAME: false,
     TRANSPARENT: true,
     ALWAYS_ON_TOP: true,
@@ -39,6 +39,13 @@ const WINDOW_CONFIG = {
     MINIMIZABLE: false,
     FULLSCREENABLE: false,
     HAS_SHADOW: false
+  },
+  // SAYSO-566: the coach window in its prompt state. WIDTH must match
+  // --pill-width in src/coachWindow/styles/CoachPrompt.css; HEIGHT is the
+  // coach's own resting window height (WINDOW_HEIGHT_SIZES.BASE).
+  CALL_PROMPT: {
+    WIDTH: 354,
+    HEIGHT: 54
   }
 };
 

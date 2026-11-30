@@ -36,9 +36,9 @@ npm run clean               # rm dist/ release*/ caches electron/native-audio/bu
 npm run kill-port           # free port 5173
 ```
 
-**No test suite.** `npm test` is a stub that exits 1. There is no lint script either — TypeScript is the only static check (`npm run build:electron` for main/preload; `tsc --noEmit` for the renderer, since `tsconfig.json` sets `noEmit`).
+**Tests:** `npm test` runs Node's built-in runner over `test/*.test.mts` (Node 22.18+ for TypeScript type stripping). Tests live in `test/`, outside `electron/`, so `tsconfig.electron.json` never compiles them into the app. They import the `.ts` source directly, so keep the logic under test in small modules with no Electron imports (`electron/utils/transientErrors.ts` is the pattern). A bug fix comes with a test that fails without the fix. There is no lint script: TypeScript is the other static check (`npx tsc -p tsconfig.electron.json --noEmit` for main/preload, `npx tsc -p tsconfig.json --noEmit` for the renderer). Both are at zero errors.
 
-`tsc --noEmit` is **not** at zero: one known error survives — `AudioSettings.tsx:85`, an `ArrayBufferLike`/`ArrayBuffer` variance complaint. Compare against that baseline before assuming a change introduced an error.
+**CI:** every PR runs the `Validate` check (`.github/workflows/ci.yml`: both typechecks plus `npm test`), and it is required by the repo ruleset. It never builds native modules or packages the app.
 
 **Cue is currently the only feature.** `coachFeature` has no second value, so any `coachFeature === 'recall'`-style comparison is unreachable and TypeScript will flag it. Don't add such branches speculatively.
 
@@ -48,7 +48,7 @@ After changing anything in `electron/*.ts`, run `npm run build:electron` — Ele
 
 - `package.json` `main` is `electron/main.js` — a **build artifact**. All `electron/**/*.js` and `.js.map` next to a `.ts` file are gitignored compiler output. Never edit them.
 - **Why they sit next to the source:** `tsconfig.electron.json` sets `outDir` *and* `rootDir` to `electron`, so `tsc` emits each file beside its `.ts` rather than into a separate `dist/`; `sourceMap: true` adds the `.js.map`. Node can't require a `.ts`, so the emitted `.js` is what actually runs. Expect a `.js` + `.js.map` pair for every `.ts` in `electron/` — that's normal, not stray build junk.
-- Exceptions — these are **hand-written JS with no `.ts` source**, and are tracked in git: `electron/streaming/*.js`, `electron/native-audio/index.js`, `electron/audioQueue.js`.
+- Exceptions — these are **hand-written JS with no `.ts` source**, and are tracked in git: `electron/streaming/*.js`, `electron/native-audio/index.js`, `electron/mic-activity/index.js`, `electron/audioQueue.js`.
 - The `.gitignore` rules are **per-directory**, one pair of lines per TS folder (`electron/utils/*.js` + `*.js.map`, and the same for `audio/`, `auth/`, `permissions/`, `shared/`, plus `electron/*.js` at the top level). Consequence: **`electron/streaming/` has no ignore rule at all**, deliberately, because its `.js` files are the hand-written ones. So adding a `.ts` to `electron/streaming/` emits an *untracked* `.js` that is indistinguishable from the tracked hand-written ones — easy to commit by accident, after which the stale committed `.js` is what Electron loads. New files in `electron/streaming/` therefore stay hand-written CommonJS `.js`, matching the rest of the folder. If you do add a `.ts` there, add **exact-path** ignore lines for its `.js` and `.js.map` — never an `electron/streaming/*.js` glob, which would silently swallow the next hand-written file someone adds.
 - The renderer is a **multi-entry Vite build**. Each window has its own HTML file at the repo root, listed in `vite.config.ts` `rollupOptions.input`, mapped to a folder under `src/`:
 
@@ -98,19 +98,28 @@ native addon (ScreenCaptureKit / AVAudioEngine)
 - Orchestration lives in `electron/audio/audioManager.ts` (`start-cue` / `stop-cue` handlers, low-audio watchdog, teardown dedup). It requires the provider lazily so a missing `.node` build doesn't crash app start.
 - The native module is **per-architecture**. Switching arch or Electron version requires `npm run rebuild-native*`; `electron-builder` hooks (`scripts/rebuild-native-for-arch.js`, `verify-and-fix-native-module.js`, `sign-native-module.js`) handle this during packaging, and the module is `asarUnpack`ed.
 
+## Call detection
+
+Detects that *another app* (v1: browsers) has the mic open, so the app can offer to start the coach. `docs/CALL_DETECTION.md` has the details and findings.
+
+- `electron/mic-activity/` is a **separate native addon** from `native-audio/` (owned by another team; don't fold this into it). macOS 14.2+ reads Core Audio's per-process list (`kAudioProcessPropertyIsRunningInput`); below 14.2 detection is off (`mode()` = `unsupported`: the only signal is device-wide, and Hey Siri pins it on); Windows watches WASAPI capture sessions. No OS permission involved.
+- `electron/callDetection/micActivityMonitor.ts` resolves events to the owning app, drops Sayso's own pids (main + `app.getAppMetrics()`), filters with `browserAllowlist.ts`, debounces 3s, and emits `call-candidate` / `call-ended`. Runs while signed in; the subscription check is per call in `main.ts`.
+- `electron/callDetection/callPrompt.ts` owns the prompt rules (`showCallDetectedPrompt` is the single entry point, 10s auto-hide, dismiss = not for this call, never over an open coach or active Cue, never during first-run setup — splash or onboarding open, or permissions incomplete, SAYSO-627); `main.ts` owns the window, which is the coach window in its prompt state (`coach-window.html?mode=prompt`, SAYSO-566): unfocusable and always on top, promoted in place to the coach when a lead is picked or the coach opens. Tray has a dev-only "Test call prompt" row. Gated by Settings > General "Meeting detection" (`coach_settings.call_detection_prompt_enabled`, default on), read synchronously from the `callDetectionPromptEnabled` cache key.
+- Packaging builds it **after** native audio and treats any failure as non-fatal (`scripts/before-pack.js`, `rebuild-mic-activity.js`, the afterPack check, the Windows CI step): a broken build ships the app without detection, never blocks a release. Dev: `npm run rebuild-mic-activity`; `scripts/mic-activity-watch.js` needs a plain-Node build (`cd electron/mic-activity && npx node-gyp rebuild`).
+
 ## Cross-platform conventions
 
 Only `darwin` and `win32` are targets. `docs/IPC_CONTRACT.md` classifies every channel.
 
 - **Never branch on `process.platform` inline inside an IPC handler.** Per-OS behavior goes behind a provider interface — `electron/audio/` (`IAudioProvider`) and `electron/permissions/` (`IPermissionsProvider`) — dispatched in that module's `index.ts`. Handlers stay thin.
 - For small presentational differences use the flags in `electron/utils/platform.ts` (`IS_MAC`, `IS_WINDOWS`, `ALLOW_VIBRANCY`), never a raw `'darwin'`/`'win32'` literal.
-- Known macOS-only seams in `main.ts`: dock badge reset, vibrancy, the ShipIt `launchctl kickstart` watchdog on update install, the `/Applications` launch guard (`electron/utils/applicationsFolder.ts`, called first thing in `whenReady()`), and `setVisibleOnAllWorkspaces` on the coach and playbook overlays.
+- Known macOS-only seams in `main.ts`: dock badge reset, the custom app menu whose ⌘Q goes through the quit confirmation (`electron/utils/quitConfirm.ts`, SAYSO-613: only tray Quit and ⌘Q confirm, never updater/signal/OS-shutdown quits), vibrancy, the ShipIt `launchctl kickstart` watchdog on update install, the `/Applications` launch guard (`electron/utils/applicationsFolder.ts`, called first thing in `whenReady()`), and `setVisibleOnAllWorkspaces` on the coach and playbook overlays.
 - `window-all-closed` is **not** a macOS-only seam — it returns early on both targets. Sayso is tray-resident on each, so no windows is an idle state, not a shutdown signal; quitting goes through the tray's Quit item, signals, or `quitAndInstall`. Quitting on non-darwin used to kill the app on Windows at the end of a login.
-- Known Windows-only seams: `Menu.setApplicationMenu(null)` (its menu is in-window, not a system menu bar) plus the `before-input-event` DevTools shortcut that replaces the F12 binding it took with it, Window Controls Overlay in `WindowManager.getTitleBarConfig()`, `skipTaskbar` on the two overlays, the tray menu's transparent background with its surface drawn in CSS, and the `app.setAppUserModelId()` call at module scope in `main.ts` (packaged builds only) that names the Launch at Login registry value — sourced from a top-level `app_id` in the packaged `package.json`, never `build.appId`, which electron-builder strips — with `electron/utils/launchAtLogin.ts` migrating pre-AUMID entries and `assets/installer.nsh` deleting them on uninstall. `docs/IPC_CONTRACT.md` has the full table.
+- Known Windows-only seams: `Menu.setApplicationMenu(null)` (its menu is in-window, not a system menu bar) plus the `before-input-event` DevTools shortcut that replaces the F12 binding it took with it, Window Controls Overlay in `WindowManager.getTitleBarConfig()`, `skipTaskbar` on the two overlays, no click-through on the call prompt window (`setIgnoreMouseEvents` toggling fires a synthetic `mouseleave` that re-enables it, so clicks fell through), the tray menu's transparent background with its surface drawn in CSS, `app.disableHardwareAcceleration()` when the x64 build runs emulated on Windows ARM (SAYSO-479: the translated GPU process can crash the whole app), and the `app.setAppUserModelId()` call at module scope in `main.ts` (packaged builds only) that names the Launch at Login registry value — sourced from a top-level `app_id` in the packaged `package.json`, never `build.appId`, which electron-builder strips — with `electron/utils/launchAtLogin.ts` migrating pre-AUMID entries and `assets/installer.nsh` deleting them on uninstall. `docs/IPC_CONTRACT.md` has the full table.
 
 ## Permissions
 
-Mic + screen recording are collected during **first-run onboarding in the splash window**, not lazily at coach-open time; a runtime guard re-surfaces the screen if they're missing. Reads use non-prompting `CGPreflightScreenCaptureAccess`; prompting happens only on explicit user action. macOS binds screen-recording permission at process launch, so granting it mid-session requires a quit-and-reopen — that's why the flow ends in "Quit and Reopen". `isPermissionsComplete()` requires the persisted flag **and** a live mic grant **and** a live screen grant. Windows goes through the same provider but gates on the mic only (two global switches, no dialog, `requestMic` opens `ms-settings:privacy-microphone`), with no flag file and no relaunch; the provider's `requirements` tells the renderer which applies, and the permissions screen lays itself out from it (one row, a live mic poll, "Continue") instead of branching on the platform. See `docs/PERMISSIONS_FLOW.md`.
+Mic + system audio are collected during **first-run onboarding in the splash window**, not lazily at coach-open time; a runtime guard re-surfaces the screen if they're missing. Prompting happens only on explicit user action. On macOS 14.4+ system audio comes from a Core Audio process tap gated by **System Audio Recording** (`kTCCServiceAudioCapture`, read via private `TCCAccessPreflight`), which applies live, with no relaunch. If it's missing but Screen Recording is granted, Cue still starts, on ScreenCaptureKit for that session (rule S-3, `docs/MACOS_AUDIO_CAPTURE_PERMISSIONS.md`). Below 14.4, or with the `force_sck_audio` company feature, it's ScreenCaptureKit + Screen Recording: reads use non-prompting `CGPreflightScreenCaptureAccess`, and macOS binds that grant at process launch, so the flow ends in "Quit and Reopen". `isPermissionsComplete()` requires the persisted flag **and** a live mic grant **and** a live screen grant, with one exception on the tap backend: System Audio **denied** while Screen Recording is granted also counts (an existing user who declined the upgrade; they stay on ScreenCaptureKit). `not-determined` doesn't, so every existing user sees the upgrade screen once. Windows goes through the same provider but gates on the mic only (two global switches, no dialog, `requestMic` opens `ms-settings:privacy-microphone`), with no flag file and no relaunch; the provider's `requirements` tells the renderer which applies, and the permissions screen lays itself out from it (one row, a live mic poll, "Continue") instead of branching on the platform. See `docs/PERMISSIONS_FLOW.md`.
 
 ## Network state
 
@@ -144,10 +153,10 @@ points**, with two deliberate exceptions:
 - `src/types/electron.d.ts` and `src/vite-env.d.ts` — ambient declarations, never
   imported by design.
 
-`Account.role?: UserRole` in `src/types/user.ts` is still declared and still never
-read: **the app has no role gates.** It's kept deliberately — unreferenced *type
-declarations* are cheap and are not deletion targets; unreferenced
-*implementation* is.
+`Account.role` is read in one place, `src/utils/canManageBilling.ts`, which only picks
+the copy of the paused / inactive subscription banners (SAYSO-547): **the app has no role gates**,
+the server enforces them. Unreferenced *type declarations* are cheap and are not
+deletion targets; unreferenced *implementation* is.
 
 To re-check reachability after a refactor, walk the import graph from the six
 root HTML entries; anything under `src/` that it doesn't reach is a deletion

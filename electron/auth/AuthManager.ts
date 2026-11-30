@@ -70,6 +70,23 @@ function isExpectedRefreshFailure(error: unknown): boolean {
   return isTransientNetworkError(error);
 }
 
+// Shown for any network-class failure during sign-in / MFA verification, in
+// place of the raw error string (SAYSO-602).
+const NETWORK_RETRY_MESSAGE = "Couldn't reach Sayso. Check your connection and try again.";
+
+/** User-facing text for a sign-in / MFA failure: friendly for network-class errors, Supabase's own message otherwise. */
+function signInErrorMessage(error: unknown): string {
+  if (error instanceof AuthError && (error.kind === 'network' || isTransientUpstreamStatus(error.status))) {
+    return NETWORK_RETRY_MESSAGE;
+  }
+  return (error as Error)?.message ?? 'Sign-in failed';
+}
+
+// Upper bound for one Supabase Auth request, body included. Long enough for a
+// slow but healthy network; short enough that a stalled response fails fast and
+// the retry backoff below takes over instead of undici's 300s body timeout.
+const AUTH_REQUEST_TIMEOUT_MS = 15_000;
+
 // Backoff delays (ms) for transient refresh failures: 1s, 3s, 10s, 30s, 60s cap
 const RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000, 60_000];
 
@@ -144,6 +161,9 @@ export class AuthManager extends EventEmitter {
    * up with verifyMFA() before the session is considered fully authenticated.
    */
   async signIn(email: string, password: string): Promise<SignInResult> {
+    // Set once this attempt has put its own tokens in memory, so a failure only
+    // ever clears what this attempt created.
+    let tokensSet = false;
     try {
       const data = await this._post<{ access_token: string; refresh_token: string }>(
         '/auth/v1/token?grant_type=password',
@@ -151,9 +171,21 @@ export class AuthManager extends EventEmitter {
       );
 
       this._setTokens(data.access_token, data.refresh_token);
+      tokensSet = true;
 
-      // Check for enrolled TOTP factors to determine if MFA step is needed
-      const factors = await this._getVerifiedFactors();
+      // Check for enrolled TOTP factors to determine if MFA step is needed.
+      // Fails closed (SAYSO-602): if the lookup errors we cannot tell whether the
+      // account has MFA, so we must not treat it as "none" and complete an aal1
+      // sign-in. The catch below drops the in-memory tokens and reports a
+      // retryable error; nothing has been persisted or emitted yet.
+      let factors: MFAFactor[];
+      try {
+        factors = await this._getVerifiedFactors();
+      } catch (lookupError: any) {
+        console.warn('[AuthManager] MFA factor lookup failed — failing sign-in closed:', lookupError?.message);
+        this._clearSession();
+        return { success: false, error: NETWORK_RETRY_MESSAGE };
+      }
       const payload = this._decodePayload(data.access_token);
       const currentAAL = payload?.aal ?? 'aal1';
 
@@ -167,7 +199,10 @@ export class AuthManager extends EventEmitter {
       this.emit('signed-in', this.getState());
       return { success: true };
     } catch (error: any) {
-      return { success: false, error: error.message };
+      // Drop any aal1 tokens set before the failure (memory only — nothing from
+      // this attempt was persisted).
+      if (tokensSet) this._clearSession();
+      return { success: false, error: signInErrorMessage(error) };
     }
   }
 
@@ -200,7 +235,7 @@ export class AuthManager extends EventEmitter {
       this.emit('signed-in', this.getState());
       return { success: true };
     } catch (error: any) {
-      return { success: false, error: error.message };
+      return { success: false, error: signInErrorMessage(error) };
     }
   }
 
@@ -467,15 +502,14 @@ export class AuthManager extends EventEmitter {
   /**
    * Returns the user's verified TOTP factors by fetching /auth/v1/user.
    * Used after password sign-in to determine if an MFA step is required.
+   * Errors propagate: an empty list must mean "no MFA enrolled", never "lookup
+   * failed" (SAYSO-602). The no-token guard is unreachable from signIn() but
+   * kept as a defensive no-op.
    */
   private async _getVerifiedFactors(): Promise<MFAFactor[]> {
     if (!this.accessToken) return [];
-    try {
-      const user = await this._get<{ factors?: MFAFactor[] }>('/auth/v1/user', this.accessToken);
-      return (user.factors ?? []).filter(f => f.status === 'verified' && f.factor_type === 'totp');
-    } catch {
-      return [];
-    }
+    const user = await this._get<{ factors?: MFAFactor[] }>('/auth/v1/user', this.accessToken);
+    return (user.factors ?? []).filter(f => f.status === 'verified' && f.factor_type === 'totp');
   }
 
   // ─── Private: HTTP ─────────────────────────────────────────────────────────
@@ -486,20 +520,45 @@ export class AuthManager extends EventEmitter {
       'apikey': this.supabaseAnonKey,
     };
     if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`;
+    return this._request<T>(path, { method: 'POST', headers, body: JSON.stringify(body) });
+  }
 
+  private async _get<T>(path: string, accessToken: string): Promise<T> {
+    return this._request<T>(path, {
+      headers: {
+        'apikey': this.supabaseAnonKey,
+        'Authorization': `Bearer ${accessToken}`,
+      },
+    });
+  }
+
+  /**
+   * The one place main talks to Supabase Auth. Every request carries a timeout
+   * covering the whole exchange — connect, headers *and* body — so a stalled
+   * response can no longer hold the refreshPromise lock for undici's default
+   * 300s body timeout (SAYSO-600).
+   *
+   * Anything that fails on the way to a parsed success body — fetch() throwing,
+   * the timeout aborting, the body stream dying mid-read (`TypeError:
+   * terminated`), or a 2xx carrying malformed JSON — becomes AuthError('network'),
+   * so the refresh path retries it and keeps it out of Sentry. Only a response
+   * the server actually answered with an error status can end the session.
+   */
+  private async _request<T>(path: string, init: RequestInit): Promise<T> {
     let response: Response;
     try {
       response = await fetch(`${this.supabaseUrl}${path}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
+        ...init,
+        signal: AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS),
       });
     } catch (fetchError: any) {
       // fetch() itself threw — DNS failure, ENOTFOUND, offline, timeout, etc.
-      throw new AuthError('network', fetchError.message ?? 'Network error');
+      throw new AuthError('network', fetchError?.message ?? 'Network error');
     }
 
     if (!response.ok) {
+      // A stalled error body is cut by the same timeout signal; the catch then
+      // falls back to the status alone, which is what decides the outcome here.
       const err = await response.json().catch(() => ({})) as {
         error?: string;
         error_code?: string;
@@ -527,48 +586,12 @@ export class AuthManager extends EventEmitter {
       );
     }
 
-    return response.json() as Promise<T>;
-  }
-
-  private async _get<T>(path: string, accessToken: string): Promise<T> {
-    let response: Response;
     try {
-      response = await fetch(`${this.supabaseUrl}${path}`, {
-        headers: {
-          'apikey': this.supabaseAnonKey,
-          'Authorization': `Bearer ${accessToken}`,
-        },
-      });
-    } catch (fetchError: any) {
-      throw new AuthError('network', fetchError.message ?? 'Network error');
+      // `await` matters: returning the bare promise would let its rejection
+      // escape this try, which is exactly how `terminated` reached Sentry.
+      return await response.json() as T;
+    } catch (bodyError: any) {
+      throw new AuthError('network', bodyError?.message ?? 'Network error');
     }
-
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({})) as {
-        error?: string;
-        error_code?: string;
-        error_description?: string;
-        message?: string;
-        msg?: string;
-      };
-
-      const errorCode = err.error_code ?? err.error ?? '';
-      const errorMessage = err.error_description ?? err.message ?? err.msg ?? err.error;
-
-      if (TERMINAL_GRANT_ERRORS.has(errorCode)) {
-        throw new AuthError(
-          'invalid_grant',
-          errorMessage ?? `Auth rejected: ${response.status}`,
-          response.status,
-        );
-      }
-      throw new AuthError(
-        'unknown',
-        errorMessage ?? `Request failed: ${response.status}`,
-        response.status,
-      );
-    }
-
-    return response.json() as Promise<T>;
   }
 }

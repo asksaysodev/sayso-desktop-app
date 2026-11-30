@@ -104,8 +104,8 @@ export interface AppSettingsAPI {
 export interface ElectronBridge {
   ipcRenderer: ElectronIpcRenderer;
   openExternal: (url: string) => void;
-  /** Opens the web app in the browser with the user already signed in. SAYSO-433. */
-  openWebApp: () => Promise<void>;
+  /** Opens the web app in the browser with the user already signed in (SAYSO-433), on the dashboard unless a page is named. */
+  openWebApp: (page?: 'subscription') => Promise<void>;
   cue: CueAPI;
   permissions: PermissionsAPI;
   autoUpdater: AutoUpdaterAPI;
@@ -117,6 +117,10 @@ export interface ElectronBridge {
 export interface PlaybookWindowAPI {
   getWindowPosition: () => Promise<[number, number]>;
   setWindowPosition: (x: number, y: number) => void;
+  /** Bottom-right handle drag (SAYSO-646): main reads the cursor and sizes the window. */
+  resizeStart: () => void;
+  resizeMove: () => void;
+  resizeEnd: () => void;
 }
 
 export interface ElectronAPIBridge {

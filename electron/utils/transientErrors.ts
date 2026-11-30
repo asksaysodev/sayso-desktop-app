@@ -3,13 +3,21 @@
  * not be treated as real failures:
  *  - 429             rate limited
  *  - 502 / 503 / 504 gateway / upstream hiccups
+ *  - 522 / 524       Cloudflare timed out reaching the origin (Supabase sits
+ *                    behind Cloudflare, SAYSO-524). 520/521/523 are left out:
+ *                    they can mean a broken or unreachable origin, not a blip.
+ *  - 529             GitHub "site overloaded": `/releases/latest` briefly
+ *                    answers 529 with an empty body while the feed and the
+ *                    release are fine, and the next check succeeds
+ *                    (SAYSO-APP-CJ / 2B, SAYSO-579). Non-standard code.
  *  - 618             GitHub release-assets CDN "jwt:expired": the signed asset
  *                    URL's short-lived token lapses before the CDN serves it, so
  *                    a fresh check simply gets a new URL. Non-standard
  *                    Fastly/Varnish code; response body reads "618 jwt:expired".
  */
 export function isTransientUpstreamStatus(status: number | undefined): boolean {
-  return status === 429 || status === 502 || status === 503 || status === 504 || status === 618;
+  return status === 429 || status === 502 || status === 503 || status === 504 ||
+    status === 522 || status === 524 || status === 529 || status === 618;
 }
 
 // Some errors carry no status field at all, only the status as *text* in the
@@ -87,6 +95,7 @@ const FLAKY_NETWORK_PATTERNS = [
   'ERR_CONNECTION_RESET',
   'ERR_TIMED_OUT',
   'ERR_CONNECTION_TIMED_OUT',
+  'ERR_HTTP2_SERVER_REFUSED_STREAM', // GitHub declined the stream; nothing was processed (SAYSO-584)
   'ECONNREFUSED',
   'ETIMEDOUT',
   'ECONNRESET',
@@ -94,11 +103,28 @@ const FLAKY_NETWORK_PATTERNS = [
   'EPIPE',
   'socket hang up',
   'fetch failed',
+  // Node fetch (undici) losing a response *after* the headers arrived: the body
+  // stream dies as `TypeError: terminated`, with the real reason on `cause`
+  // (UND_ERR_BODY_TIMEOUT on a stalled body, UND_ERR_SOCKET on a dropped one).
+  // 'terminated' is a broad substring, but it is the only text undici puts on
+  // the top-level error (SAYSO-600).
+  'terminated',
+  'UND_ERR_BODY_TIMEOUT',
+  // AbortSignal.timeout() firing on a main-process fetch (TimeoutError).
+  'aborted due to timeout',
 ];
 
-/** Scan both `message` and `code` — Node surfaces the code in either place. */
+/**
+ * Scan both `message` and `code` — Node surfaces the code in either place — on
+ * the error and one level down its `cause`, where Node fetch keeps the undici
+ * error that explains a generic `fetch failed` / `terminated`.
+ */
 function matchesAny(err: any, patterns: string[]): boolean {
-  const haystack = `${err?.message ?? ''} ${err?.code ?? ''}`.toLowerCase();
+  const cause = err?.cause;
+  const haystack = [err?.message, err?.code, cause?.message, cause?.code]
+    .map(part => `${part ?? ''}`)
+    .join(' ')
+    .toLowerCase();
   return patterns.some(p => haystack.includes(p.toLowerCase()));
 }
 

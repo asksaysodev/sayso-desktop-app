@@ -1,4 +1,11 @@
 import { LeadType } from "@/types/coach";
+import type { CueLaunchSource } from "@/types/cueLaunchSource";
+
+export type CueSessionLaunch = {
+    launchSource: CueLaunchSource;
+    /** Only for a reset: the session it replaced. */
+    resetFromSessionId?: string;
+};
 
 export type LpmamField = 'location' | 'price' | 'motivation' | 'agent' | 'mortgage' | 'appointment';
 export type LpmamData = Record<LpmamField, string | null>;
@@ -6,6 +13,22 @@ export type LpmamData = Record<LpmamField, string | null>;
 export type CoachFeature = 'cue';
 
 export type EnabledFeature = 'cue' | 'smart_capture' | 'playbooks' | 'pulse';
+
+export type CoachErrorIcon = 'pause' | 'offline';
+
+/**
+ * The coach window's banner. The action lives with its message so a later error
+ * can't inherit a stale button.
+ */
+export interface CoachError {
+    message: string;
+    /** With a title, the message follows it on the same line, muted. */
+    title?: string;
+    /** 'warning' is an expected state, not a failure. Default 'error'. */
+    severity?: 'warning' | 'error';
+    icon?: CoachErrorIcon;
+    action?: 'open-subscription';
+}
 
 export interface SessionData {
     sessionId: string;
@@ -44,10 +67,13 @@ export interface CoachWindowStore {
     // ========== SHARED STATE ========== //
     isCoachActive: boolean;
     isCoachLoading: boolean;
+    // isCoachLoading because of a start (not a stop): stop flips isCoachActive
+    // off up front, so the two otherwise look the same (SAYSO-566)
+    isCoachStarting: boolean;
     callDurationInSeconds: number;
     sessionData: SessionData | null;
     coachFeature: CoachFeature;
-    error: string | null;
+    error: CoachError | null;
     cue: CueState;
 
     // ========== SHARED ACTIONS ========== //
@@ -65,11 +91,13 @@ export interface CoachWindowStore {
 
     // ========== CUE ACTIONS ========== //
     setLeadType: (leadType: LeadType | null) => void;
-    cue_createNewSession: (leadType: LeadType | null) => Promise<SessionData>;
+    /** `launch` is stored as coach_sessions.launch_source / reset_from_session_id (SAYSO-696). */
+    cue_createNewSession: (leadType: LeadType | null, launch: CueSessionLaunch) => Promise<SessionData>;
     cue_handleStartCue: () => Promise<void>;
     cue_handleStopCue: () => Promise<void>;
     cue_handleLocalTeardown: () => Promise<void>;
-    cue_stopSession: (sessionId: string) => Promise<SessionData>;
+    /** Resolves null when the session was already gone server-side (404). */
+    cue_stopSession: (sessionId: string) => Promise<SessionData | null>;
     cue_resetStates: () => void;
     cue_onPressResetSession: () => Promise<void>;
     cue_removeInsight: (insightId: string) => void;

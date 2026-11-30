@@ -307,6 +307,25 @@ class WindowManager {
     };
   }
 
+  /**
+   * The coach window in its prompt state (SAYSO-566): the coach's own spot and
+   * window options, sized to the prompt pill, and unable to take focus so it
+   * never pulls the keyboard away from the call. main.ts turns it into the
+   * regular coach (focusable, resizable by its renderer) when it's launched.
+   */
+  static getCallPromptWindowConfig() {
+    return {
+      ...this.getCoachWindowConfig(),
+      width: WINDOW_CONFIG.CALL_PROMPT.WIDTH,
+      height: WINDOW_CONFIG.CALL_PROMPT.HEIGHT,
+      skipTaskbar: true,
+      show: false,
+      focusable: false,
+      // macOS: the first click on the unfocused window hits the button
+      acceptFirstMouse: true,
+    };
+  }
+
   static getAppSettingsWindowConfig() {
       const desiredWidth = 850;
       const desiredHeight = 610;

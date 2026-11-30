@@ -145,7 +145,8 @@ class AudioDeviceManager {
     // Lifecycle logs are deliberately unconditional: in packaged builds main's console is wrapped
     // into the file logger, and SCK start/settle timing is the evidence SAYSO-355 lacked.
     const startedAt = Date.now();
-    console.log(`🎤 [AUDIO MANAGER] System audio start requested (backend=${this.getSystemAudioBackend() || 'screencapturekit'})`);
+    const backend = options.forceScreenCaptureKit ? 'screencapturekit (session fallback)' : (this.getSystemAudioBackend() || 'screencapturekit');
+    console.log(`🎤 [AUDIO MANAGER] System audio start requested (backend=${backend})`);
     try {
       await this.initialize();
       const { streamingCallback, ...captureOptions } = options;
@@ -173,7 +174,7 @@ class AudioDeviceManager {
    * @param {Function} streamingCallback - Required callback for audio chunks
    * @returns {Promise<Object>} - Result object with success
    */
-  async startProspectStreaming({ streamingCallback } = {}) {
+  async startProspectStreaming({ streamingCallback, forceScreenCaptureKit = false } = {}) {
     await this.initialize();
     
     if (!streamingCallback || typeof streamingCallback !== 'function') {
@@ -183,7 +184,7 @@ class AudioDeviceManager {
     // Set streaming callback
     this.setStreamingCallback(streamingCallback);
     
-    const started = await this.startSystemAudioCapture({ streamingOnly: true });
+    const started = await this.startSystemAudioCapture({ streamingOnly: true, forceScreenCaptureKit: !!forceScreenCaptureKit });
     if (!started.success) {
       throw new Error(started.error || '[AUDIO MANAGER] System audio capture failed to start');
     }

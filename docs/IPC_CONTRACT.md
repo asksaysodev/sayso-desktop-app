@@ -45,7 +45,7 @@ not a target.
 
 | Channel | Kind | Notes |
 |---|---|---|
-| `permissions-check` | invoke | `{ mic, screen, requirements }`. Live grant status plus the provider's static `requirements: { screen, relaunchOnComplete }` (macOS `{ true, true }`, Windows `{ false, false }`) so the screen can lay itself out from the payload, not the platform. Windows: mic = live `getMediaAccessStatus` (`denied`/`restricted` block, anything else counts as granted); `screen` always `true`. |
+| `permissions-check` | invoke | `{ mic, screen, systemAudio, requirements, upgrade }`. Live grant status plus the provider's static `requirements: { screen, relaunchOnComplete, systemAudio }` (macOS SCK `{ true, true, 'screen-recording' }`, macOS tap `{ true, false, 'audio-capture' }`, Windows `{ false, false, 'none' }`) so the screen can lay itself out from the payload, not the platform. `systemAudio` is the tap backend's System Audio state (`null` elsewhere). `upgrade` is true for an existing macOS user on the tap backend who has Screen Recording but hasn't granted System Audio yet; the screen then shows the upgrade copy and lets a decline continue on ScreenCaptureKit. Windows: mic = live `getMediaAccessStatus` (`denied`/`restricted` block, anything else counts as granted); `screen` always `true`. |
 | `permissions-request-mic` | invoke | macOS: inline prompt when not-determined, else opens the Microphone privacy pane. Windows: no dialog exists — opens `ms-settings:privacy-microphone` and returns `action: 'open-settings'`. |
 | `permissions-check-screen` | invoke | Screen-recording grant. **darwin-relevant** (ScreenCaptureKit); Windows has no equivalent gate → returns `true`. |
 | `permissions-request-screen` | invoke | Surfaces the macOS Screen Recording prompt. **darwin-only meaning**; Windows no-op. |
@@ -72,6 +72,10 @@ not a target.
 | `auth:open-web-app` | invoke |
 | `get-user-auth` | send |
 | `update-user-auth` | send |
+
+> `auth:open-web-app` takes an optional page name (`'subscription'`); main maps it
+> to a fixed path and anything else opens the dashboard. Never accept a URL or path
+> from a renderer: the opened URL carries a sign-in token (SAYSO-547).
 
 > `auth:sign-out` triggers `audioManager.cleanupAllAudioCapture()`; the cleanup
 > itself is platform-dispatched, but the auth handler is not.
@@ -117,7 +121,7 @@ not a target.
 | `set-tray-menu-height` | send | Height is measured from the rendered menu (`.tray-menu-items`), not computed from a row count — the renderer reports after every render and on `visibilitychange`. |
 | `tray-show-window` | send | |
 | `tray-logout` | send | |
-| `quit-app` | send | |
+| `quit-app` | send | Goes through `requestQuit()` (`utils/quitConfirm.ts`, SAYSO-613): a native confirmation dialog, worded for an active Cue session, active call detection, or neither. Cue keeps running until the user confirms. |
 
 ### Updates — **universal** (Electron autoUpdater abstracts the platform)
 
@@ -132,6 +136,23 @@ not a target.
 > The autoUpdater **channels** are universal, but the underlying updater
 > **feed** differs per OS (Squirrel.Mac vs. Squirrel.Windows / NSIS) and the
 > ShipIt-watchdog install step is darwin-only — see "Non-IPC platform code".
+
+### Call-detected prompt — **universal** (`electron/callDetection/callPrompt.ts`)
+
+The prompt is the coach window in its prompt state (SAYSO-566). `call-prompt:*` messages are ignored unless they come from the current prompt window (not one still playing its exit, nor one already promoted to the coach).
+
+| Channel | Kind | Notes |
+|---|---|---|
+| `call-prompt:launch` | invoke | Start for Seller / Buyer. Same gates as opening the coach (online, mic), then promotes the window to the coach. Resolves `true` once it's the coach (the renderer then starts Cue); `false` if not launched: offline, no mic, or the prompt timed out or was replaced/promoted during the mic check (the sender is re-checked after it). |
+| `coach:get-mode` | invoke | `'prompt'` while the sender is the current prompt, `'coach'` otherwise. The coach window's renderer asks on mount and after a launch that didn't go through, because `call-prompt:promoted` is one-shot and can land before its listener. |
+| `coach:get-opener` | invoke | How the open coach was opened: `'shortcut' \| 'tray' \| 'web_app' \| 'call_prompt' \| 'other'` (`electron/utils/coachOpener.ts`, SAYSO-696). Recorded when a coach appears (created, or this prompt promoted: `call_prompt` for a lead pick, otherwise the opener that promoted it), kept while it stays open, cleared on close. The renderer sends it as `launchSource` with `POST /cue/session/new`; Reset sends `'reset'` + `resetFromSessionId` instead. |
+| `call-prompt:dismiss` | send | Hides the prompt; no re-show for the same mic session. |
+| `call-prompt:hover` | send | `boolean`: pointer entered / left the pill. Pauses / resumes the auto-hide with the remaining time, and, on macOS only, turns the window's click-through off / on (Windows stays clickable: toggling it there fires a synthetic `mouseleave` that re-enables it, so clicks fell through). |
+| `dev:show-call-prompt` | send | Dev-only tray trigger; no-op when `app.isPackaged`. |
+| `set-call-detection-prompt-enabled-cache` | send | Settings pushes the confirmed "Meeting detection" value into main's cache (SAYSO-531); `false` also closes an open prompt. |
+
+> The **channels** are universal. The window's above-full-screen behavior uses
+> `setVisibleOnAllWorkspaces` on macOS only, inside `createCallPromptWindow()`.
 
 ### Launch at login — **universal**
 
@@ -174,6 +195,13 @@ call site.
 | `auth-tokens-refreshed` | Refreshed tokens payload (backward-compat for unmigrated windows). |
 | `auth:session-expired` | Session expired. |
 | `auth-session-expired` | Session expired (backward-compat alias). |
+
+**Call-detected prompt (to the coach window in its prompt state only)**
+
+| Channel | Purpose |
+|---|---|
+| `call-prompt:exit` | Play the exit; main closes the window `CALL_PROMPT_EXIT_MS` later (timeout, dismiss). |
+| `call-prompt:promoted` | The window is now the coach (launch, or the coach opened from elsewhere): swap the prompt view for the coach's. |
 
 **Cue**
 
@@ -238,9 +266,11 @@ engineer knows where the OS seams are outside the provider layer.
 | ShipIt watchdog on update install (~388–431) | darwin-only | `launchctl kickstart` workaround for pended Squirrel.Mac ShipIt jobs. Windows uses its own updater flow. |
 | `x-apple.systempreferences:` deep links | darwin-only | Opening privacy panes — lives inside `MacPermissionsProvider`. |
 | `ms-settings:privacy-microphone` deep link | win32-only | Opens the Microphone privacy page — lives inside `WindowsPermissionsProvider.requestMic()`. |
+| `app.disableHardwareAcceleration()` at module scope (~1521) | win32-only, emulated ARM only | Runs only when the x64 build is translated on Windows ARM (`app.runningUnderARM64Translation`). The emulated GPU process there can crash through every Chromium fallback mode, which `LOG(FATAL)`s the app (SAYSO-479). Gated on `IS_WINDOWS` because an x64 Mac build under Rosetta also reports translation. Must precede `whenReady()`. |
 | `app.setAppUserModelId(APP_ID)` at module scope (~97) | win32-only, packaged only | Windows identity string. Drives taskbar grouping, toast identity and — the reason it is set — the **value name** Electron writes for Launch at Login. Unset, Electron derives `electron.app.<app.name>`, matching neither the appId nor the AUMID electron-builder stamps on the shortcuts. **Not read from `build.appId`:** electron-builder strips the whole `build` key out of the packaged `package.json`, after applying `extraMetadata`, so that read throws at module scope in any packaged build on every platform. Each channel publishes a top-level `app_id` through `extraMetadata` instead, with `build.appId` as the dev fallback and a literal backstop — see `docs/VERSIONING.md`. **Module scope, not `whenReady()`:** it must precede any window, tray or login-item call, and `whenReady()` early-returns behind the OS-version and `/Applications` guards. Skipped when unpackaged so a dev toggle can't repoint the installed app's Run value at the dev binary. |
 | `migrateLegacyWindowsLoginItem()` in `whenReady()` (`utils/launchAtLogin.ts`) | win32-only, packaged only | One-shot rehoming of a Run value written under the pre-AUMID name. Matches `launchItems` on the exe path rather than hardcoding the old name, preserves the Task Manager enabled state, and never throws. Without it, flipping the AUMID would strand the old value: Windows keeps launching the app while the toggle reads Disabled. |
-| `Menu.setApplicationMenu(null)` in `whenReady()` | win32-only | Windows renders the default app menu as an in-window File/Edit/View strip. macOS keeps it: it supplies ⌘Q and the Edit-role clipboard accelerators. The `before-input-event` DevTools shortcut below exists because removing it also removed F12 / Ctrl+Shift+I. |
+| `Menu.setApplicationMenu(null)` in `whenReady()` | win32-only | Windows renders the default app menu as an in-window File/Edit/View strip. macOS keeps a menu: it supplies ⌘Q and the Edit-role clipboard accelerators. The `before-input-event` DevTools shortcut below exists because removing it also removed F12 / Ctrl+Shift+I. |
+| Custom app menu in `whenReady()` | darwin-only | Electron's default macOS menu rebuilt from roles, except the Quit item: ⌘Q calls `requestQuit()` so it confirms like the tray's Quit (SAYSO-613). Other quits (updater, signals, OS shutdown/logout) skip the dialog, which is why it isn't a `before-quit` hook. Windows has no ⌘Q and no menu. |
 | DevTools shortcut via `before-input-event` (`browser-window-created`) | win32, dev builds only | Restores F12 / Ctrl+Shift+I after the app menu is removed. macOS still has ⌥⌘I from its menu. |
 | `WindowManager.getTitleBarConfig()` | per-platform | `titleBarStyle: 'hiddenInset'` on macOS; Window Controls Overlay (`'hidden'` + `titleBarOverlay`) on Windows, which has no `hiddenInset`. Used by splash, onboarding and app settings. **`titleBarOverlay` is not Windows-only:** `color`/`symbolColor` are (`@platform win32,linux`), but `height` applies on macOS too — it sizes the band the traffic lights sit in. Both platforms get `height`; only Windows gets the colours. |
 | `'activate'` → `handleLauncherActivation()` | darwin-only | Dock click / re-open while running (SAYSO-435). Toggles the tray menu; an open splash, onboarding or settings window is focused instead, and signed-out / permissions-incomplete gets the splash. |
