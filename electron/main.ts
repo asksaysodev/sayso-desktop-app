@@ -29,6 +29,7 @@ import { enforceApplicationsFolderLocation, isOutsideApplicationsFolder } from '
 import { enforceMinimumMacOSVersion } from './utils/osVersion';
 import { migrateLegacyWindowsLoginItem } from './utils/launchAtLogin';
 import { getAssetPath } from './utils/assetPath';
+import { trayIconFileName, EMBEDDED_TRAY_ICONS, resolveTrayIcon, createOncePerKey } from './utils/trayIcon';
 import type { UpdateState } from './shared/update';
 import { AuthManager } from './auth/AuthManager';
 import type { AuthState } from './auth/AuthManager';
@@ -1341,7 +1342,7 @@ function handleLauncherActivation() {
   }
   // A boot glyph that never loaded leaves no tray to anchor the menu to. The
   // click is the user asking for it, so try once more (SAYSO-550).
-  if (!registerTray()) {
+  if (!registerTray('launcher')) {
     console.log('[MAIN] launcher activation — no tray, focusing existing window');
     focusExistingWindow();
     return;
@@ -1350,32 +1351,53 @@ function handleLauncherActivation() {
   showTrayMenu('tray');
 }
 
-/**
- * Builds the tray glyph for the current platform.
- *
- * The `…Template.png` assets are pure-black-plus-alpha macOS template images:
- * `setTemplateImage(true)` lets the OS invert them for the menu bar. That flag
- * is a no-op on Windows, which would paint the raw black glyph onto the (by
- * default dark) taskbar, so Windows gets its own pre-coloured pair and picks
- * between them from the taskbar theme.
- */
+/** Disk path of the tray glyph; `trayIconFileName` has the per-platform rule. */
 function getTrayIconPath(useWhiteGlyph: boolean): string {
-  const stagingPrefix = IS_STAGING ? 'staging-' : '';
-  const trayIconFile = IS_WINDOWS && useWhiteGlyph
-    ? `${stagingPrefix}tray-icon44-white.png`
-    : `${stagingPrefix}tray-icon44Template.png`;
-  return getAssetPath(trayIconFile);
+  return getAssetPath(trayIconFileName(IS_STAGING, IS_WINDOWS, useWhiteGlyph));
 }
 
-function createTrayIcon(iconPath: string): Electron.NativeImage | null {
-  let icon = nativeImage.createFromPath(iconPath);
-  if (icon.isEmpty()) return null;
+/** Sizes a decoded glyph for the platform's tray; null when it decoded empty. */
+function buildTrayIcon(image: Electron.NativeImage): Electron.NativeImage | null {
+  if (image.isEmpty()) return null;
 
   const size = IS_WINDOWS ? 16 : 19;
-  icon = icon.resize({ width: size, height: size });
+  const icon = image.resize({ width: size, height: size });
   if (IS_MAC) icon.setTemplateImage(true);
 
   return icon;
+}
+
+type TrayIconCaller = 'boot' | 'launcher' | 'theme-refresh';
+
+// One warning per glyph file per process: the theme refresh runs on every
+// `nativeTheme` update, and a blocked file stays blocked, so repeats add
+// nothing, but a second blocked file (the other theme's glyph) still reports.
+const shouldReportTrayIconFallback = createOncePerKey();
+
+/**
+ * Loads a tray glyph from disk, falling back to the copy embedded in the main
+ * bundle when the file decodes empty (SAYSO-606). Null only when both fail.
+ */
+function loadTrayIcon(useWhiteGlyph: boolean, caller: TrayIconCaller): Electron.NativeImage | null {
+  const fileName = trayIconFileName(IS_STAGING, IS_WINDOWS, useWhiteGlyph);
+  const iconPath = getAssetPath(fileName);
+  const resolved = resolveTrayIcon({
+    loadDisk: () => buildTrayIcon(nativeImage.createFromPath(iconPath)),
+    loadEmbedded: () => {
+      const base64 = EMBEDDED_TRAY_ICONS[fileName];
+      return base64 ? buildTrayIcon(nativeImage.createFromBuffer(Buffer.from(base64, 'base64'))) : null;
+    },
+    onFallback: () => {
+      if (!shouldReportTrayIconFallback(fileName)) return;
+      console.warn('[MAIN] Tray icon file is empty, using the embedded copy:', iconPath);
+      Sentry.captureMessage('Tray icon loaded from embedded fallback', {
+        level: 'warning',
+        tags: { 'tray.caller': caller, 'tray.platform': process.platform },
+        extra: { glyph: IS_WINDOWS && useWhiteGlyph ? 'white' : 'template', ...describeTrayIconFile(iconPath) },
+      });
+    },
+  });
+  return resolved?.icon ?? null;
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -1416,14 +1438,15 @@ async function refreshWindowsTrayIcon() {
   const taskbarIsLight = await isWindowsTaskbarLight();
   if (!tray || tray.isDestroyed()) return;
 
-  const iconPath = getTrayIconPath(!taskbarIsLight);
-  const icon = createTrayIcon(iconPath);
+  const icon = loadTrayIcon(!taskbarIsLight, 'theme-refresh');
   if (icon) {
     tray.setImage(icon);
     return;
   }
-  // The current glyph stays up, but it was picked for the other taskbar theme
-  // and can be near-invisible on this one, so it still warrants an event.
+  // Disk and embedded glyph both empty. The current glyph stays up, but it was
+  // picked for the other taskbar theme and can be near-invisible on this one,
+  // so it still warrants an event.
+  const iconPath = getTrayIconPath(!taskbarIsLight);
   console.warn('[MAIN] Tray icon repaint skipped, icon is empty:', iconPath);
   Sentry.captureMessage('Tray icon failed to load - icon is empty', {
     level: 'warning',
@@ -1432,9 +1455,10 @@ async function refreshWindowsTrayIcon() {
   });
 }
 
-// A boot-time glyph that decodes empty is usually transient (an update still
-// swapping resources, AV holding the file), and without it there is no tray at
-// all, so retry before giving up. A launcher click retries again after that.
+// With the embedded fallback (SAYSO-606) the tray only fails to build when the
+// embedded glyph decodes empty too, i.e. a broken build. Without it there is no
+// tray at all, so still retry before giving up; a launcher click retries again
+// after that.
 const TRAY_ICON_BOOT_RETRY_DELAYS_MS = [2000, 5000];
 
 /**
@@ -1457,23 +1481,23 @@ function registerTrayIconMenu(attempt = 0) {
     extra: {
       attempts: attempt + 1,
       icon: describeTrayIconFile(getTrayIconPath(true)),
-      ...(IS_WINDOWS && { fallbackIcon: describeTrayIconFile(getTrayIconPath(false)) }),
+      embeddedIconEmpty: true,
     },
   });
 }
 
 /**
  * Creates the tray icon and sets up click handlers. Returns false, with no
- * tray, when neither glyph loads.
+ * tray, when neither the disk nor the embedded glyph loads.
  */
-function registerTray(): boolean {
+function registerTray(caller: Exclude<TrayIconCaller, 'theme-refresh'> = 'boot'): boolean {
   if (tray && !tray.isDestroyed()) return true;
 
   // Assume a dark taskbar (the Windows 11 default) so the first paint is right
-  // in the common case; the async theme read below corrects a light one. That
-  // repaint also corrects the fallback glyph, used when the white one is gone.
-  const icon = createTrayIcon(getTrayIconPath(true))
-    ?? (IS_WINDOWS ? createTrayIcon(getTrayIconPath(false)) : null);
+  // in the common case; the async theme read below corrects a light one, and
+  // retries the disk glyph if this paint used the embedded copy. macOS has no
+  // such repaint, so an embedded glyph stays for the process (same bytes).
+  const icon = loadTrayIcon(true, caller);
   if (!icon) return false;
 
   tray = new Tray(icon);
