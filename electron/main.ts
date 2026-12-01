@@ -25,6 +25,7 @@ import { resetPermissionsIfCertChanged } from './utils/permissionsMigration';
 import { IS_MAC, IS_WINDOWS, ALLOW_VIBRANCY } from './utils/platform';
 import { isWindowsTaskbarLight } from './utils/windowsTrayTheme';
 import { classifyUpdaterError, isTransientNetworkError, updaterErrorMessage, READ_ONLY_VOLUME_MESSAGE } from './utils/transientErrors';
+import { sendAppVersionReport, isRefusedReport } from './utils/appVersionReport';
 import { enforceApplicationsFolderLocation, isOutsideApplicationsFolder } from './utils/applicationsFolder';
 import { enforceMinimumMacOSVersion } from './utils/osVersion';
 import { migrateLegacyWindowsLoginItem } from './utils/launchAtLogin';
@@ -985,25 +986,14 @@ async function reportAppVersionIfChanged(baseUrl: string, accessToken: string, s
 	const runningVersion = app.getVersion();
 	if (runningVersion === storedVersion) return;
 	const osLabel = process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : process.platform;
-	const osVersion = process.getSystemVersion();
-	await axios.put(
-		`${baseUrl}/accounts/update-account`,
-		{
-		updateData: {
-			desktop_app_latest_version: runningVersion,
-			desktop_app_os: `${osLabel} ${osVersion}`,
-			desktop_app_updated_at: new Date().toISOString(),
-		},
-		},
-		{ headers: { Authorization: `Bearer ${accessToken}` }, timeout: 5000 }
-	);
+	await sendAppVersionReport(axios.put, baseUrl, accessToken, runningVersion, `${osLabel} ${process.getSystemVersion()}`);
 }
 
 function maybeReportAppVersion(baseUrl: string, accessToken: string, user: AuthUser | false | null): void {
 	if (!app.isPackaged || IS_STAGING || !user) return;
 	reportAppVersionIfChanged(baseUrl, accessToken, user.desktop_app_latest_version as string | null | undefined).catch((err) => {
 		console.warn('[MAIN] Failed to report app version:', err?.message);
-		if (!isTransientNetworkError(err)) Sentry.captureException(err);
+		if (!isRefusedReport(err) && !isTransientNetworkError(err)) Sentry.captureException(err);
 	});
 }
 
