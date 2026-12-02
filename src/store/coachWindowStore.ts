@@ -6,6 +6,7 @@ import { cue_removeExpired, cue_removeTooOld, cue_sortByPriority } from '../coac
 import { CUE_STOP_MESSAGE, cueBillingRefusal, cueStartErrorMessage, isSubscriptionRefusal } from '../coachWindow/helpers/cueErrorMessage';
 import apiClient from '../config/axios';
 import { getAccountProfile } from '@/utils/getAccountProfile';
+import { getSystemTimeZone } from '@/utils/systemTimeZone';
 import { CoachFeature, CoachWindowStore, EnabledFeature, LpmamData } from '@/types/store/coachWindowStore';
 import type { CoachOpener } from '@/types/cueLaunchSource';
 import { Prospect } from '@/types/coach';
@@ -183,11 +184,14 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
 
     cue_createNewSession: async (leadType, launch) => {
         try {
+            const timeZone = getSystemTimeZone();
             const payload = {
                 data: {
                     leadType,
                     launchSource: launch.launchSource,
                     ...(launch.resetFromSessionId && { resetFromSessionId: launch.resetFromSessionId }),
+                    // So appointments spoken in local time can be stored in UTC (SAYSO-713).
+                    ...(timeZone && { timeZone }),
                 }
             };
             const response = await apiClient.post('/cue/session/new', payload);
