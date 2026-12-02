@@ -342,26 +342,31 @@ export function applySystemAudioBackendOverride(): void {
   console.log(`[Audio] System-audio backend override: ${force ? 'forcing ScreenCaptureKit' : 'none'}`);
 }
 
-export const ECHO_CANCELLATION_FEATURE = 'echo_cancellation';
-export const ECHO_CANCELLATION_ALWAYS_FEATURE = 'echo_cancellation_always';
+// One switch per environment, so it can be proven on staging before production gets it:
+// `echo_cancellation_on` in the packaged package.json, set by electron-builder's extraMetadata
+// (build.staging.js for staging, package.json `build.extraMetadata` for production). The
+// ECHO_CANCELLATION_ON env var (1 / 0) overrides it, which is how a dev run (`npm run dev`, no
+// extraMetadata) turns it on.
+const appPkg = require('../../package.json') as { echo_cancellation_on?: boolean };
 
-// Both native modules start with echo cancellation off, so an account without the feature never
+export function isEchoCancellationOn(): boolean {
+  const env = process.env.ECHO_CANCELLATION_ON;
+  if (env === '1') return true;
+  if (env === '0') return false;
+  return appPkg.echo_cancellation_on === true;
+}
+
+// Both native modules start with echo cancellation off, so a build with the switch off never
 // calls into them. On Windows that also keeps a dev's SAYSO_AEC_ENABLE in force.
 let lastAppliedEcho: EchoCancellationMode = 'off';
 
-// Company features, read at each Cue start: `echo_cancellation` = auto (macOS skips it on
-// headphones; Windows has no such check and treats it as on), `echo_cancellation_always` = on.
+// Read at each Cue start. On means `auto`: macOS skips it on headphones (nothing to cancel);
+// Windows has no such check and treats it as on.
 export function applyEchoCancellationSetting(): void {
   if (!provider) return;
   const hasModes = typeof provider.setEchoCancellation === 'function';
   if (!hasModes && typeof provider.setEchoCancellationEnabled !== 'function') return;
-  let mode: EchoCancellationMode = 'off';
-  try {
-    const features = cacheStore.getValue('enabledFeatures');
-    if (features.includes(ECHO_CANCELLATION_ALWAYS_FEATURE)) mode = 'on';
-    else if (features.includes(ECHO_CANCELLATION_FEATURE)) mode = 'auto';
-  } catch {
-  }
+  const mode: EchoCancellationMode = isEchoCancellationOn() ? 'auto' : 'off';
   if (mode === lastAppliedEcho) return;
   lastAppliedEcho = mode;
   if (!hasModes) {

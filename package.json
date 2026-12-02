@@ -103,7 +103,8 @@
   "build": {
     "appId": "com.asksayso.app",
     "extraMetadata": {
-      "app_id": "com.asksayso.app"
+      "app_id": "com.asksayso.app",
+      "echo_cancellation_on": false
     },
     "productName": "Sayso",
     "publish": {
