@@ -9,6 +9,9 @@
 
 # Dependencies
 node_modules/
+# Also a symlink named node_modules (git worktrees link it to the main checkout's); `node_modules/`
+# with the slash only matches a directory.
+node_modules
 
 # Build artifacts
 dist/

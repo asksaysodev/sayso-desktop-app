@@ -364,18 +364,19 @@ let lastAppliedEcho: EchoCancellationMode = 'off';
 // Windows has no such check and treats it as on.
 export function applyEchoCancellationSetting(): void {
   if (!provider) return;
-  const hasModes = typeof provider.setEchoCancellation === 'function';
-  if (!hasModes && typeof provider.setEchoCancellationEnabled !== 'function') return;
   const mode: EchoCancellationMode = isEchoCancellationOn() ? 'auto' : 'off';
   if (mode === lastAppliedEcho) return;
   lastAppliedEcho = mode;
-  if (!hasModes) {
-    const supported = provider.setEchoCancellationEnabled!(mode !== 'off');
-    console.log(`[Audio] Echo cancellation: ${mode !== 'off' ? 'on' : 'off'}${supported ? '' : ' (not in this native build)'}`);
+  // The shared index.js wrapper defines both switches on every platform and returns null / false
+  // when the native module lacks one, so which exists is decided by calling, not by typeof.
+  // macOS exports setEchoCancellation (modes); Windows exports setEchoCancellationEnabled (on/off).
+  const result = provider.setEchoCancellation?.(mode) ?? null;
+  if (result) {
+    console.log(`[Audio] Echo cancellation: ${mode} (engine ${result.available ? 'linked' : 'not linked'}, ${result.engaged ? (result.appliedLive ? 'applied live' : 'engaged') : 'applies at next mic start'})`);
     return;
   }
-  const result = provider.setEchoCancellation!(mode);
-  console.log(`[Audio] Echo cancellation: ${mode}${result ? ` (engine ${result.available ? 'linked' : 'not linked'}, ${result.engaged ? (result.appliedLive ? 'applied live' : 'engaged') : 'applies at next mic start'})` : ''}`);
+  const supported = provider.setEchoCancellationEnabled?.(mode !== 'off') ?? false;
+  console.log(`[Audio] Echo cancellation: ${mode !== 'off' ? 'on' : 'off'}${supported ? '' : ' (not in this native build)'}`);
 }
 
 export function getSystemAudioBackend(): SystemAudioBackend | null {
