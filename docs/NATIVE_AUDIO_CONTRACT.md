@@ -42,8 +42,13 @@ Read alongside [`AUDIO_MODULE_WINDOWS_ASSESSMENT.md`](./AUDIO_MODULE_WINDOWS_ASS
 | 16 | `setForceScreenCaptureKit` | `boolean` | no (sync) — **optional, macOS**. Global override (the `force_sck_audio` company feature) |
 | 17 | `getSystemAudioPermissionStatus` | `'granted' \| 'denied' \| 'not-determined' \| 'unknown'` | no (sync) — **optional, macOS**. Never prompts |
 | 18 | `requestSystemAudioPermission` | `Promise<same union>` | yes — **optional, macOS**. Prompts only when `not-determined` |
-| 19 | `setEchoCancellationEnabled` | `void` | no (sync) — **optional** (echo cancellation; Windows today) |
-| 20 | `getEchoCancellationState` | `{ built, enabled, active, delayMs?, lastError? }` | no (sync) — **optional** (echo cancellation; Windows today) |
+| 19 | `getEchoCancellationState` | `{ built, enabled, active, reason?, delayMs?, lastError? }` | no (sync) — **optional** (echo cancellation, both platforms; `reason` macOS only) |
+| 20 | `setEchoCancellationEnabled` | `void` | no (sync) — **optional, Windows**. Echo cancellation on/off |
+| 21 | `setEchoCancellation` | `{ requested, engaged, appliedLive, available }` | no (sync) — **optional, macOS**. `'off' \| 'auto' \| 'on'`; `auto` skips it on headphones |
+
+Rows 20–21 are the same switch per platform. `audioManager.applyEchoCancellationSetting()` calls
+whichever exists at each Cue start, from the `echo_cancellation` (auto) and
+`echo_cancellation_always` (on) company features.
 
 Rows 15–18 are feature-checked by `index.js` (it returns `null` / `false` when a
 method is missing), so Windows doesn't export them. On macOS 14.4+ system audio
@@ -499,6 +504,36 @@ Only `aec_failed` is a failure (escalated); the rest are breadcrumbs.
 > visible `_failed` event. Build the two together.
 
 ---
+
+### Echo-cancellation monitoring (macOS)
+
+macOS emits the same `aec_*` lifecycle vocabulary as Windows, so both platforms
+share `electron/audio/aecCallSummary.ts`, the Sentry handling in
+`audioManager.ts` and the `aec` fields in `micDiagnostics.ts`.
+
+- **Sentry warnings:** only `aec_failed`, at most once per type (event + reason)
+  per call. Nothing per chunk; `aec_stats` stays in the log.
+- **Per-call summary:** one `[Cue] Echo cancellation summary` log line when a call
+  ends, and the Sentry scope for the whole call (context `echo_cancellation`, tags
+  `aec_enabled` / `aec_active` / `aec_fallback` = `none`, `headphones`,
+  `no_reference` or `problem`). One Sentry event at the end only when echo
+  cancellation was on and hit a real problem.
+- **Mic diagnostics:** tags `aec` and `aec_built`, extra `mic_aec`.
+
+| Event | Meaning on macOS |
+|---|---|
+| `aec_switched on\|off` | `setEchoCancellation` moved between `off` and `auto` / `on` |
+| `aec_started rate=16000 frame_ms=10 setting= output=` | pipeline started with the mic session |
+| `aec_engine_ready engine=webrtc_aec3 reason=` | canceller started, or reset after a device / format change |
+| `aec_engine_unavailable reason=not_built` | built without the WebRTC library: mic keeps its normal path |
+| `aec_reference_missing reason=system_audio_not_started\|system_audio_stopped` / `aec_reference_present` | no system audio to cancel against: mic passes through. `not_started` is normal at call start |
+| `aec_bypassed reason=headphones` | `auto` mode on headphones: deliberate, not a problem |
+| `aec_queue_full path=mic\|system packets= total=` | worker stalled. `mic`: **those mic packets were lost** (Windows delivers them directly); `system`: no reference for them |
+| `aec_stats …` (every 60 s) / `aec_stopped …` (mic stop) | session totals: frames cancelled, delay, `reduction_db`, added latency, CPU, drops |
+| `aec_failed reason=engine_create_failed` | the WebRTC engine would not start: mic passes through |
+| `aec_failed reason=process_error code=` | 100 frames in a row failed; mic passes through. Re-armed by the next good frame |
+
+`echo_state` and `echo_resync` remain as log-only detail.
 
 ## Build
 

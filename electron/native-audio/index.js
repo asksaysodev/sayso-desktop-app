@@ -79,6 +79,50 @@ class AudioDeviceManager {
     }
   }
 
+  getOutputDeviceInfo() {
+    if (typeof nativeAudio.getOutputDeviceInfo !== 'function') return null;
+    return nativeAudio.getOutputDeviceInfo();
+  }
+
+  startOutputDeviceWatcher() {
+    if (typeof nativeAudio.startOutputDeviceWatcher !== 'function') return null;
+    return nativeAudio.startOutputDeviceWatcher();
+  }
+
+  stopOutputDeviceWatcher() {
+    if (typeof nativeAudio.stopOutputDeviceWatcher !== 'function') return false;
+    return nativeAudio.stopOutputDeviceWatcher();
+  }
+
+  getCaptureTimestampStats(reset = false) {
+    if (typeof nativeAudio.getCaptureTimestampStats !== 'function') return null;
+    return nativeAudio.getCaptureTimestampStats(!!reset);
+  }
+
+  setEchoCancellation(mode) {
+    if (typeof nativeAudio.setEchoCancellation !== 'function') return null;
+    return nativeAudio.setEchoCancellation(mode);
+  }
+
+  /**
+   * Echo cancellation state for monitoring, or null when the native module has none.
+   * @returns {{built: boolean, enabled: boolean, active: boolean, reason?: string, delayMs?: number, lastError?: string}|null}
+   */
+  getEchoCancellationState() {
+    if (typeof nativeAudio.getEchoCancellationState !== 'function') return null;
+    return nativeAudio.getEchoCancellationState();
+  }
+
+  getEchoCancellationStatus() {
+    if (typeof nativeAudio.getEchoCancellationStatus !== 'function') return null;
+    return nativeAudio.getEchoCancellationStatus();
+  }
+
+  getEchoEngineInfo() {
+    if (typeof nativeAudio.getEchoEngineInfo !== 'function') return null;
+    return nativeAudio.getEchoEngineInfo();
+  }
+
   /**
    * Set streaming callback for real-time audio chunks
    * @param {Function} callback - Callback function(buffer, format)
@@ -280,17 +324,6 @@ class AudioDeviceManager {
     if (typeof nativeAudio.setEchoCancellationEnabled !== 'function') return false;
     nativeAudio.setEchoCancellationEnabled(Boolean(on));
     return true;
-  }
-
-  /**
-   * Echo cancellation state, or null when the native module has no echo cancellation.
-   * `built` = the WebRTC engine is compiled in. `active` is false while the mic is passed
-   * through for lack of a reference. `lastError` = the most recent failure event since launch.
-   * @returns {{built: boolean, enabled: boolean, active: boolean, delayMs?: number, lastError?: string}|null}
-   */
-  getEchoCancellationState() {
-    if (typeof nativeAudio.getEchoCancellationState !== 'function') return null;
-    return nativeAudio.getEchoCancellationState();
   }
 }
 

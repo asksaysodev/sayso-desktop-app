@@ -37,9 +37,10 @@ function numberField(fields: Record<string, string>, key: string): number | null
 const FALLBACK_EVENTS = new Set([
   'aec_failed',              // engine or worker failed: mic passed through
   'aec_engine_unavailable',  // module built without the WebRTC library
+  'aec_bypassed',            // deliberate: headphones, so there is no echo to cancel (macOS)
   'aec_reference_missing',   // no system audio to cancel against (also normal before the prospect speaks)
   'aec_backlog_dropped',     // fell behind: frames skipped cancellation
-  'aec_queue_full',          // worker stalled: capture thread delivered directly
+  'aec_queue_full',          // worker stalled: delivered directly (Windows); packets lost (macOS)
 ]);
 
 /** Fallbacks that mean something went wrong, rather than "nothing to cancel yet". */
@@ -72,6 +73,9 @@ export function createAecCallTracker() {
   let engine: string | null = null;
   let captureFrames = 0;
   let aecFrames = 0;
+  // The running mic session, from its last aec_stats: totals so far, replaced by its aec_stopped.
+  let liveCaptureFrames = 0;
+  let liveAecFrames = 0;
   let delayMs: number | null = null;
   let addedLatencyMs: number | null = null;
   let reductionDb: number | null = null;
@@ -88,6 +92,8 @@ export function createAecCallTracker() {
       engine = null;
       captureFrames = 0;
       aecFrames = 0;
+      liveCaptureFrames = 0;
+      liveAecFrames = 0;
       delayMs = null;
       addedLatencyMs = null;
       reductionDb = null;
@@ -119,7 +125,13 @@ export function createAecCallTracker() {
         if (delay !== null && delay >= 0) delayMs = delay;
         if (fields.enabled === '1') enabled = true;
       }
+      if (name === 'aec_stats') {
+        liveCaptureFrames = numberField(fields, 'capture_frames') ?? 0;
+        liveAecFrames = numberField(fields, 'aec_frames') ?? 0;
+      }
       if (name === 'aec_stopped') {
+        liveCaptureFrames = 0;
+        liveAecFrames = 0;
         // Session totals for one mic session; a call can have several (mic restarts).
         captureFrames += numberField(fields, 'capture_frames') ?? 0;
         aecFrames += numberField(fields, 'aec_frames') ?? 0;
@@ -142,10 +154,12 @@ export function createAecCallTracker() {
     /** Null when echo cancellation was never switched on and emitted nothing in this call. */
     summary(): AecCallSummary | null {
       if (!enabled && !sawAnyEvent) return null;
+      const totalCapture = captureFrames + liveCaptureFrames;
+      const totalAec = aecFrames + liveAecFrames;
       return {
         enabled,
-        active: aecFrames > 0,
-        activePercent: captureFrames > 0 ? Math.round((aecFrames / captureFrames) * 1000) / 10 : null,
+        active: totalAec > 0,
+        activePercent: totalCapture > 0 ? Math.round((totalAec / totalCapture) * 1000) / 10 : null,
         delayMs,
         addedLatencyMs,
         reductionDb,
@@ -170,9 +184,14 @@ export function formatAecCallSummary(s: AecCallSummary): string {
 
 /** Sentry tags for the call: short, searchable values. */
 export function aecCallSummaryTags(s: AecCallSummary): Record<string, string> {
+  const keys = Object.keys(s.fallbacks);
+  const fallback = s.hadProblem ? 'problem'
+    : keys.some((key) => key.startsWith('aec_reference_missing')) ? 'no_reference'
+    : keys.length > 0 ? 'headphones'
+    : 'none';
   return {
     aec_enabled: String(s.enabled),
     aec_active: String(s.active),
-    aec_fallback: s.hadProblem ? 'problem' : Object.keys(s.fallbacks).length > 0 ? 'no_reference' : 'none',
+    aec_fallback: fallback,
   };
 }

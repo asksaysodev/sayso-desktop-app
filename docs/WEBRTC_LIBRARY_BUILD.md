@@ -1,4 +1,7 @@
-# WebRTC echo-cancellation library (Windows)
+# WebRTC echo-cancellation library
+
+macOS has its own library; see [macOS](#macos) at the end. Everything else in this guide is about
+Windows.
 
 On Windows, echo cancellation uses the WebRTC AEC3 echo canceller. It is built
 once, from WebRTC source outside this repo, as a single static library,
@@ -237,3 +240,32 @@ this guide.
 | The script stops with `Unrecognised third-party object` | A newer WebRTC revision pulled in a new component. Add it, with its licence file, to the `$components` table in the script. |
 | node-gyp fails with `No module named 'distutils'` | node-gyp 9 needs Python 3.11, as in CI. Set `$env:npm_config_python` to a Python 3.11 `python.exe`. |
 | The app logs `not_built` although the file is there | The module was built before the file was added. Run `npm run rebuild-native-win` again. |
+
+## macOS
+
+macOS uses `webrtc-audio-processing` 2.1, the standalone packaging of WebRTC's audio
+processing, rather than the upstream WebRTC tree Windows builds from. Our wrapper
+(`third_party/webrtc-apm/include/sayso_apm.h`, `src/sayso_apm.cpp`) gives it the same small
+C interface.
+
+| Piece | What it is |
+|---|---|
+| `deps/webrtc_apm/mac-arm64/libsayso_apm.a`, `deps/webrtc_apm/mac-x64/libsayso_apm.a` | The libraries, one per architecture, committed with Git LFS next to the Windows one. |
+| `third_party/webrtc-apm/` | The wrapper source and header, `VERSION` (what the libraries were built from, and when) and `COPYING` (BSD licence). |
+| `scripts/build-webrtc-apm.sh` (repo root) | Rebuilds both libraries from the `v2.1` tag with meson/ninja and writes them to `deps/webrtc_apm/mac-*/`. |
+| `scripts/webrtc-apm-status.js mac-<arch>` | The same check Windows uses, run by `binding.gyp`: it reports a missing library or a Git LFS pointer instead of failing at link time. |
+
+| | arm64 | x64 |
+|---|---|---|
+| Size | 5,860,944 bytes | 5,976,512 bytes |
+| SHA-256 | `0ea7c4e3db77b752fe8543b670159bdb1a46deaa5bb6ce0f317b2fd8fbe4b940` | `363d0306c978f8d081dcd0f58504007155613cd9aac520c1a364bfa9d421db15` |
+
+macOS releases are built on a developer's Mac (`npm run package`), so that Mac needs Git LFS:
+`git lfs install`, then `git lfs pull`. `scripts/native-build-env.js` sets
+`SAYSO_REQUIRE_WEBRTC_APM=1` on macOS too, so packaging stops if the library is missing or is
+only a pointer. A development build (`npm run rebuild-native`) builds without echo cancellation
+instead, and the addon reports `aec_engine_unavailable reason=not_built`.
+
+To rebuild, run `scripts/build-webrtc-apm.sh` from the repo root, check that the app still
+cancels echo, then commit the two `.a` files (Git LFS picks them up through `.gitattributes`)
+and update the sizes and hashes above.

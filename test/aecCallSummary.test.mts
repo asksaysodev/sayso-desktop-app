@@ -89,3 +89,31 @@ test('a build without the library reports why it never cancelled', () => {
   assert.equal(s.hadProblem, true);
   assert.equal(s.lastError, 'aec_engine_unavailable reason=not_built');
 });
+
+test('during the call, aec_stats already makes it active; aec_stopped replaces it, not adds to it', () => {
+  const call = createAecCallTracker();
+  call.reset(true);
+  call.onEvent('aec_stats mode=aec capture_frames=3000 aec_frames=2700 delay_ms=9 enabled=1');
+  const during = call.summary();
+  assert.ok(during);
+  assert.equal(during.active, true);
+  assert.equal(during.activePercent, 90);
+  call.onEvent(STOPPED);
+  assert.equal(call.summary()?.activePercent, 90);
+  call.onEvent(STOPPED.replace('aec_frames=5400', 'aec_frames=0'));
+  assert.equal(call.summary()?.activePercent, 45);
+});
+
+test('headphones are a deliberate bypass, not a problem; a missing reference outranks them', () => {
+  const call = createAecCallTracker();
+  call.reset(true);
+  call.onEvent('aec_bypassed reason=headphones');
+  const s = call.summary();
+  assert.ok(s);
+  assert.equal(s.hadProblem, false);
+  assert.equal(aecCallSummaryTags(s).aec_fallback, 'headphones');
+  call.onEvent('aec_reference_missing reason=system_audio_stopped');
+  const later = call.summary();
+  assert.ok(later);
+  assert.equal(aecCallSummaryTags(later).aec_fallback, 'no_reference');
+});

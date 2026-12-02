@@ -3,8 +3,8 @@
 // Diagnostic call recording (SAYSO_AEC_DIAG_RECORDING) is never compiled into
 // these builds, on any platform.
 //
-// On Windows, echo cancellation is part of the native audio module, so a
-// packaged build must link the WebRTC library: SAYSO_REQUIRE_WEBRTC_APM=1 makes
+// Echo cancellation is part of the native audio module on Windows and macOS,
+// so a packaged build must link the WebRTC library: SAYSO_REQUIRE_WEBRTC_APM=1 makes
 // electron/native-audio/binding.gyp fail when it is missing, rather than
 // quietly building a module without echo cancellation.
 //
@@ -16,7 +16,7 @@ function nativeBuildEnv() {
   const env = { ...process.env };
   // Diagnostic call recording is for developer builds only; never ship it.
   delete env.SAYSO_AEC_DIAG_RECORDING;
-  if (process.platform !== 'win32') {
+  if (process.platform !== 'win32' && process.platform !== 'darwin') {
     return env;
   }
   if (process.env.SAYSO_ALLOW_BUILD_WITHOUT_AEC === '1') {

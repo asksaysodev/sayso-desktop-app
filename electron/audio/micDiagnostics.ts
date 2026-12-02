@@ -89,7 +89,7 @@ async function takeSnapshot(provider: IAudioProvider | null): Promise<{ status: 
   }
 }
 
-/** Echo cancellation (Windows): a sync native read, null where the module has none (macOS). */
+/** Echo cancellation: a sync native read, null where the native build has none. */
 function readEchoCancellationState(provider: IAudioProvider | null): EchoCancellationState | null {
   try {
     return provider?.getEchoCancellationState?.() ?? null;
@@ -166,7 +166,7 @@ export async function collectMicDiagnostics(
     tags.aec_built = aec.built === undefined ? 'unknown' : String(aec.built);
     extra.mic_aec = { ...aec };
     summary +=
-      ` aec=${tags.aec} aec_built=${tags.aec_built} aec_delay_ms=${aec.delayMs ?? '?'}` +
+      ` aec=${tags.aec}${aec.reason ? ` aec_reason=${aec.reason}` : ''} aec_built=${tags.aec_built} aec_delay_ms=${aec.delayMs ?? '?'}` +
       ` aec_last_error=${aec.lastError ? `"${aec.lastError}"` : 'none'}`;
   }
 

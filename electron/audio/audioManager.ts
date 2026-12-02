@@ -2,7 +2,7 @@ import { app, ipcMain, powerMonitor } from 'electron';
 import * as Sentry from '@sentry/electron/main';
 
 import { isTransientNetworkError } from '../utils/transientErrors';
-import type { IAudioProvider, AudioFormat, SystemAudioBackend, SystemAudioPermissionState } from './IAudioProvider';
+import type { IAudioProvider, AudioFormat, SystemAudioBackend, SystemAudioPermissionState, EchoCancellationMode } from './IAudioProvider';
 import * as cacheStore from '../store/cacheManager';
 import { aecCallSummaryTags, createAecCallTracker, formatAecCallSummary } from './aecCallSummary';
 import { collectMicDiagnostics, installMicDiagnosticsListeners, type MicStartOrigin } from './micDiagnostics';
@@ -116,7 +116,7 @@ let cueLowAudioTimer: ReturnType<typeof setTimeout> | null = null;
  *  report is throttled. Reset at session start alongside cueCaptureStats. */
 let micRecoveryFailedReportedThisSession = false;
 
-/** Echo cancellation over the current call (Windows): dedupes its Sentry warnings to one per
+/** Echo cancellation over the current call: dedupes its Sentry warnings to one per
  *  failure type per call, and builds the one summary per call. Reset at session start. */
 const aecCall = createAecCallTracker();
 let aecCallSessionId: string | null = null;
@@ -168,8 +168,15 @@ function finishAecCall(): void {
   }
 }
 
-function startAecCall(sessionId: string | null): void {
-  if (aecCallSummaryTimer) finishAecCall();  // previous call's summary still pending
+/** Every path that ends a call: stop, failed start, cleanup. No-op when no call is open. */
+function scheduleAecCallSummary(): void {
+  if (!aecCallSessionId) return;
+  if (aecCallSummaryTimer) clearTimeout(aecCallSummaryTimer);
+  aecCallSummaryTimer = setTimeout(finishAecCall, AEC_CALL_SUMMARY_DELAY_MS);
+}
+
+function startAecCall(sessionId: string): void {
+  if (aecCallSessionId) finishAecCall();  // previous call's summary still pending
   let enabledNow = false;
   try {
     enabledNow = provider?.getEchoCancellationState?.()?.enabled ?? false;
@@ -241,15 +248,14 @@ export function initAudioProvider(): void {
 
         if (event.startsWith('aec_')) {
           aecCall.onEvent(event);
-          if (event.startsWith('aec_stats') || event.startsWith('aec_stopped') || event.startsWith('aec_switched')) {
-            updateAecSentryScope();
-          }
+          updateAecSentryScope();
           // Echo cancellation never costs mic audio (the mic passes through), so its failures stay
           // warnings, and each type reaches Sentry at most once per call.
-          if (event.includes('_failed')) {
+          // Matched by name: `aec_stats mode=passthrough_failed` also contains `_failed`.
+          if (event.startsWith('aec_failed')) {
             if (aecCall.shouldReport(event)) Sentry.captureMessage(`[native-audio] ${event}`, 'warning');
-            return;
           }
+          return;
         }
 
         if (event.startsWith('mic_route_recovery_failed')) {
@@ -334,6 +340,37 @@ export function applySystemAudioBackendOverride(): void {
   lastAppliedForceSck = force;
   provider.setForceScreenCaptureKit(force);
   console.log(`[Audio] System-audio backend override: ${force ? 'forcing ScreenCaptureKit' : 'none'}`);
+}
+
+export const ECHO_CANCELLATION_FEATURE = 'echo_cancellation';
+export const ECHO_CANCELLATION_ALWAYS_FEATURE = 'echo_cancellation_always';
+
+// Both native modules start with echo cancellation off, so an account without the feature never
+// calls into them. On Windows that also keeps a dev's SAYSO_AEC_ENABLE in force.
+let lastAppliedEcho: EchoCancellationMode = 'off';
+
+// Company features, read at each Cue start: `echo_cancellation` = auto (macOS skips it on
+// headphones; Windows has no such check and treats it as on), `echo_cancellation_always` = on.
+export function applyEchoCancellationSetting(): void {
+  if (!provider) return;
+  const hasModes = typeof provider.setEchoCancellation === 'function';
+  if (!hasModes && typeof provider.setEchoCancellationEnabled !== 'function') return;
+  let mode: EchoCancellationMode = 'off';
+  try {
+    const features = cacheStore.getValue('enabledFeatures');
+    if (features.includes(ECHO_CANCELLATION_ALWAYS_FEATURE)) mode = 'on';
+    else if (features.includes(ECHO_CANCELLATION_FEATURE)) mode = 'auto';
+  } catch {
+  }
+  if (mode === lastAppliedEcho) return;
+  lastAppliedEcho = mode;
+  if (!hasModes) {
+    const supported = provider.setEchoCancellationEnabled!(mode !== 'off');
+    console.log(`[Audio] Echo cancellation: ${mode !== 'off' ? 'on' : 'off'}${supported ? '' : ' (not in this native build)'}`);
+    return;
+  }
+  const result = provider.setEchoCancellation!(mode);
+  console.log(`[Audio] Echo cancellation: ${mode}${result ? ` (engine ${result.available ? 'linked' : 'not linked'}, ${result.engaged ? (result.appliedLive ? 'applied live' : 'engaged') : 'applies at next mic start'})` : ''}`);
 }
 
 export function getSystemAudioBackend(): SystemAudioBackend | null {
@@ -960,6 +997,8 @@ export async function cleanupAllAudioCapture(): Promise<void> {
   } catch (error) {
     console.error('[Cleanup] Error during audio cleanup:', error);
     Sentry.captureException(error);
+  } finally {
+    scheduleAecCallSummary();
   }
 }
 
@@ -1011,10 +1050,7 @@ export async function stopCue(): Promise<{ success: boolean; error?: string; ded
     } finally {
       if (statsAtStop.sessionStartedAtMs > 0) cuePreviousTeardownAtMs = Date.now();
       // After teardown, failed or not: the call is over for echo cancellation either way.
-      if (statsAtStop.sessionStartedAtMs > 0) {
-        if (aecCallSummaryTimer) clearTimeout(aecCallSummaryTimer);
-        aecCallSummaryTimer = setTimeout(finishAecCall, AEC_CALL_SUMMARY_DELAY_MS);
-      }
+      scheduleAecCallSummary();
       cueStopInFlight = null;
     }
   })();
@@ -1050,6 +1086,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       }
 
       applySystemAudioBackendOverride();
+      applyEchoCancellationSetting();
 
       const permsCheck = await checkOSPermissionsGranted();
       if (!permsCheck.granted) {
@@ -1106,7 +1143,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       cueCaptureStats.sessionStartedAtMs = Date.now();
       cueMicSilence = emptyCueMicSilence();
       micRecoveryFailedReportedThisSession = false;
-      startAecCall(sessionId ?? null);
+      startAecCall(sessionId);
 
       // Create AudioStreamer for 2 audio websockets (user + prospect)
       const AudioStreamer = getAudioStreamerCtor();
@@ -1248,6 +1285,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
         console.error('[Cue] Error tearing down after failed start:', teardownErr);
         cueAudioStreamer = null;
       }
+      scheduleAecCallSummary();
       return { success: false, error: error.message };
     } finally {
       cueStartInFlight = null;

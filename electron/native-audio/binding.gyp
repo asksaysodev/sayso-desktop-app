@@ -11,7 +11,19 @@
       ],
       "conditions": [
         ["OS=='mac'", {
-          "sources": [ "src/audio_device_manager.mm" ],
+          "sources": [ "src/audio_device_manager.mm", "src/echo/echo_engine.cpp", "src/echo/echo_pipeline.cpp" ],
+          "variables": {
+            "apm_lib%": "<!(node scripts/webrtc-apm-status.js mac-<(target_arch))"
+          },
+          "conditions": [
+            ["apm_lib==1", {
+              "defines": [ "SAYSO_HAVE_APM=1" ],
+              "include_dirs": [ "third_party/webrtc-apm/include" ],
+              "link_settings": {
+                "libraries": [ "<(module_root_dir)/deps/webrtc_apm/mac-<(target_arch)/libsayso_apm.a" ]
+              }
+            }]
+          ],
           "link_settings": {
             "libraries": [
               "-framework CoreAudio",
