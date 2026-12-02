@@ -3109,6 +3109,19 @@ struct MicAgcState {
 static MicAgcState g_micAgc;
 static bool g_micLayoutMismatchReported = false;
 
+// A multi-channel mic buffer we can't read: count the drop, and say why once per format (reset where
+// the tap adopts a new format). Both the plain and the echo-cancellation paths of the mic tap block
+// use it. Without the event, the only symptom is the JS stall watchdog restarting the engine.
+static void SaysoMicReportLayoutDrop(AVAudioPCMBuffer* buffer, int channels, bool interleaved) {
+    g_micTapDroppedLayout.fetch_add(1, std::memory_order_relaxed);
+    if (g_micLayoutMismatchReported) return;
+    g_micLayoutMismatchReported = true;
+    const AudioBufferList* abl = buffer.audioBufferList;
+    EmitLifecycleEvent("mic_downmix_layout_mismatch_failed channels=" + std::to_string(channels) +
+                       " buffers=" + std::to_string(abl ? (int)abl->mNumberBuffers : -1) +
+                       " interleaved=" + (interleaved ? "1" : "0"));
+}
+
 static std::string SaysoFormatDb(float linear) {
     char buf[16];
     snprintf(buf, sizeof(buf), "%.1f", linear > 0 ? 20.0 * log10(linear) : -120.0);
@@ -3370,7 +3383,7 @@ static bool TryStartMicrophoneCaptureOnce(int waitForFirstTapMs, const char** fa
                 std::vector<float> mono;
                 if (frames > 0) SaysoMicDownmix(buffer, isFloat32, interleaved, channels, frames, mono);
                 if (mono.empty()) {
-                    g_micTapDroppedLayout.fetch_add(1, std::memory_order_relaxed);
+                    SaysoMicReportLayoutDrop(buffer, channels, interleaved);  // SAYSO-716
                     return;
                 }
                 pushed = mono.size();
@@ -3409,14 +3422,7 @@ static bool TryStartMicrophoneCaptureOnce(int waitForFirstTapMs, const char** fa
                 // Without this the tap would drop every buffer for the whole session with no
                 // diagnostic, and the only symptom would be the JS stall watchdog restarting the
                 // engine in a loop.
-                g_micTapDroppedLayout.fetch_add(1, std::memory_order_relaxed);
-                if (!g_micLayoutMismatchReported) {
-                    g_micLayoutMismatchReported = true;
-                    const AudioBufferList* abl = buffer.audioBufferList;
-                    EmitLifecycleEvent("mic_downmix_layout_mismatch_failed channels=" + std::to_string(channels) +
-                                       " buffers=" + std::to_string(abl ? (int)abl->mNumberBuffers : -1) +
-                                       " interleaved=" + (interleaved ? "1" : "0"));
-                }
+                SaysoMicReportLayoutDrop(buffer, channels, interleaved);
                 delete streamData;
                 return;
             }
