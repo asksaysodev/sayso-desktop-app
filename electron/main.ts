@@ -2230,6 +2230,8 @@ app.on('before-quit', async (event: Event) => {
     console.log('App quitting - cleaning up audio capture...');
   }
 
+  // Synchronously, before the first await: an async before-quit isn't waited for.
+  audioManager.finishEchoCancellationCallNow();
   // Force cleanup of all audio capture before quitting
   await audioManager.cleanupAllAudioCapture();
   stopMicActivityMonitor();

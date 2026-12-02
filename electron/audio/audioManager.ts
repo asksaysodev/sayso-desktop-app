@@ -168,6 +168,13 @@ function finishAecCall(): void {
   }
 }
 
+/** App quit: report the open call's summary now. The usual 500 ms wait for the final
+ *  `aec_stopped` can outlive the process, and Electron doesn't await an async before-quit, so the
+ *  summary uses the totals so far. No-op when no call is open. */
+export function finishEchoCancellationCallNow(): void {
+  if (aecCallSessionId) finishAecCall();
+}
+
 /** Every path that ends a call: stop, failed start, cleanup. No-op when no call is open. */
 function scheduleAecCallSummary(): void {
   if (!aecCallSessionId) return;
@@ -248,7 +255,9 @@ export function initAudioProvider(): void {
 
         if (event.startsWith('aec_')) {
           aecCall.onEvent(event);
-          updateAecSentryScope();
+          // Only while a call is open: `aec_switched` fires at Cue start, before startAecCall, and a
+          // start that fails there would otherwise leave the tags on every later, unrelated error.
+          if (aecCallSessionId) updateAecSentryScope();
           // Echo cancellation never costs mic audio (the mic passes through), so its failures stay
           // warnings, and each type reaches Sentry at most once per call.
           // Matched by name: `aec_stats mode=passthrough_failed` also contains `_failed`.
