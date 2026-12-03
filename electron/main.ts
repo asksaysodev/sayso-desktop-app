@@ -2635,9 +2635,10 @@ ipcMain.on('call-prompt:hover', (event, hovered: boolean) => {
   // which turns it back on, so a click always lands on the app behind.
   if (IS_MAC) callPromptWindow?.setIgnoreMouseEvents(hovered !== true, { forward: true });
 });
-// Dev-only trigger from the tray; no-op in packaged builds.
+// Tray "Test Call Detection Widget" trigger: dev and staging builds only,
+// no-op in packaged production builds (SAYSO-720).
 ipcMain.on('dev:show-call-prompt', () => {
-  if (app.isPackaged) return;
+  if (app.isPackaged && !IS_STAGING) return;
   showCallDetectedPrompt({ id: `dev-${Date.now()}`, appKey: 'dev', startedAt: Date.now() });
 });
 ipcMain.on('close-coach-window', () => {

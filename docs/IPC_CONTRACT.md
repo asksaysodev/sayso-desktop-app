@@ -148,7 +148,7 @@ The prompt is the coach window in its prompt state (SAYSO-566). `call-prompt:*` 
 | `coach:get-opener` | invoke | How the open coach was opened: `'shortcut' \| 'tray' \| 'web_app' \| 'call_prompt' \| 'other'` (`electron/utils/coachOpener.ts`, SAYSO-696). Recorded when a coach appears (created, or this prompt promoted: `call_prompt` for a lead pick, otherwise the opener that promoted it), kept while it stays open, cleared on close. The renderer sends it as `launchSource` with `POST /cue/session/new`; Reset sends `'reset'` + `resetFromSessionId` instead. |
 | `call-prompt:dismiss` | send | Hides the prompt; no re-show for the same mic session. |
 | `call-prompt:hover` | send | `boolean`: pointer entered / left the pill. Pauses / resumes the auto-hide with the remaining time, and, on macOS only, turns the window's click-through off / on (Windows stays clickable: toggling it there fires a synthetic `mouseleave` that re-enables it, so clicks fell through). |
-| `dev:show-call-prompt` | send | Dev-only tray trigger; no-op when `app.isPackaged`. |
+| `dev:show-call-prompt` | send | Tray "Test Call Detection Widget" trigger (dev + staging); no-op in packaged production builds. |
 | `set-call-detection-prompt-enabled-cache` | send | Settings pushes the confirmed "Meeting detection" value into main's cache (SAYSO-531); `false` also closes an open prompt. |
 
 > The **channels** are universal. The window's above-full-screen behavior uses
