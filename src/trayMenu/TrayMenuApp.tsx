@@ -9,6 +9,10 @@ import { useNetworkState } from '@/hooks/useNetworkState';
 import { UpdatePhase } from '@/types/update';
 import { IS_WINDOWS } from '@/utils/platform';
 
+// Dev runs and staging builds (`vite build --mode staging`) show the test row;
+// production builds never do. Main enforces the same gate (SAYSO-720).
+const SHOW_TEST_CALL_PROMPT = import.meta.env.DEV || import.meta.env.MODE === 'staging';
+
 const TrayMenuApp = () => {
   const [isCoachOpen, setIsCoachOpen] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
@@ -248,13 +252,13 @@ const TrayMenuApp = () => {
           </>
         )}
 
-        {import.meta.env.DEV && isAuthenticated && (
+        {SHOW_TEST_CALL_PROMPT && isAuthenticated && (
           <>
             <button
               className="tray-menu-item"
               onClick={() => window.electron?.ipcRenderer?.send('dev:show-call-prompt')}
             >
-              <span className="tray-menu-item-label">Test call prompt</span>
+              <span className="tray-menu-item-label">Test Call Detection Widget</span>
             </button>
             <div className="tray-menu-separator" />
           </>
