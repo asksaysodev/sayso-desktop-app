@@ -6,7 +6,9 @@ the native audio module (`electron/native-audio`), and the JavaScript pipeline
 stays as it is.
 
 **It ships off.** With it off, the mic reaches the app exactly as before:
-same bytes, same chunks, same format.
+same bytes, same chunks, same format. With it on (Windows), the mic reaches
+the app as 48 kHz mono float for the whole call, cleaned or not, so the format
+does not change when the prospect pauses.
 
 You can turn it on in any of these ways. Pick one, or combine them.
 

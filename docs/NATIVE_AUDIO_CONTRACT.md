@@ -299,9 +299,11 @@ speakers) from the mic. Throws `TypeError` unless `on` is a boolean.
   audio is lost, duplicated or reordered. Also applies to later sessions.
 - **Off means today's behavior, exactly:** the mic reaches the callback with
   the same bytes, chunks and format as a build without echo cancellation.
-- **On, without a reference, also passes through exactly.** Until system audio
-  is being captured (`startProspectStreaming`), or if the engine cannot run,
-  the mic is delivered as captured: original bytes and format.
+- **On (Windows) means one format for the whole call: 48 kHz / 1 channel /
+  32-bit float.** Cleaned when the canceller removed echo from a frame; the plain mic,
+  in the same format, when it could not (no system audio yet, the prospect
+  silent, engine unavailable or failed). The format no longer flips each time
+  the reference goes idle.
 - Emits `aec_switched on` / `aec_switched off` on the lifecycle channel.
 - **Default: off.** Nothing changes for the app until JS calls
   `setEchoCancellationEnabled(true)` (for example once, before the first
@@ -359,12 +361,15 @@ on the first buffer of every engine build, then
 `mic_agc_status gain_db=… speech_db=… source_channels=3` ~5s in and every ~30s
 while downmixing.
 
-**Windows with echo cancellation on:** while the echo canceller is cleaning the
-mic, chunks are **48 kHz / 1 channel / 32-bit float**. While it passes the mic
-through (no system audio yet, switched off, engine unavailable), chunks carry
-the device's original bytes and format. The format can therefore change
-between two callbacks of the same session (it also changes today when the mic
-device changes); each callback's `format` describes its own `buffer`.
+**Windows with echo cancellation on:** every chunk is **48 kHz / 1 channel / 32-bit
+float**, whether the canceller cleaned it or passed the mic through (no system
+audio yet, the prospect silent, engine unavailable or failed), including across
+mic device changes. The format changes only when the switch changes: switching
+off hands back what was in flight in the device's original bytes and format,
+and the capture path continues from there. One exception: if the canceller's
+worker stalls for seconds and its queues fill (`aec_queue_full`), the capture
+thread delivers those packets itself, in the device's format. Each callback's
+`format` always describes its own `buffer`.
 
 **Windows is not required to match 48 kHz / float exactly.** Downstream
 `streaming/audioConverter.js` resamples/downmixes to the wire format
@@ -493,7 +498,7 @@ Only `aec_failed` is a failure (escalated); the rest are breadcrumbs.
 | `aec_resynced path= reason=jump\|slip` | a stream's timing broke or drifted too far and was re-aligned |
 | `aec_timestamps_untrusted path= offset_s=` | a device stamps buffers on a foreign clock (seen with Remote Desktop); placed by arrival time instead |
 | `aec_clock_jumped path= shift_s=` | a device's clock stopped and resumed (seen after laptop sleep); its timestamps are shifted back by that amount |
-| `aec_backlog_dropped frames= total=` | the canceller fell over 2 s behind; those frames skipped cancellation and went out as captured |
+| `aec_backlog_dropped frames= total=` | the canceller fell over 2 s behind; those frames skipped cancellation and went out unprocessed (still 48 kHz mono float) |
 | `aec_queue_full packets= total=` | its queues filled (worker stalled for seconds); the capture thread delivered those packets directly |
 | `aec_delivery_returned_to_capture` | switched off: delivery handed back to the capture path |
 | `aec_stats …` (every 60 s) / `aec_stopped …` (session end) | mode, frames cancelled vs passed through, echo delay, echo reduction (dB), added latency, CPU per frame, drops |

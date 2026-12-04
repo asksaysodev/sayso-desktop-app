@@ -806,9 +806,11 @@ void AecPipeline::ProcessFrames() {
     if (sink_) {
       sink_(out, kFrameSamples);
     }
-    // To the app: cleaned audio when the engine cancelled this frame and the
-    // switch is on; otherwise the original bytes, exactly as captured.
-    DeliverFrame(out, out == cleanFrame_.data() && enabled_.load(std::memory_order_acquire), frameStart);
+    // To the app, while the switch is on: this frame in the pipeline's format
+    // (48 kHz mono float), cleaned or not, so the format never flips when the
+    // prospect pauses and the reference goes idle. Switched off: the original
+    // bytes, exactly as captured.
+    DeliverFrame(out, out == cleanFrame_.data(), enabled_.load(std::memory_order_acquire), frameStart);
     if (engine_ && aecFrames_ % 100 == 1) {
       EngineStats es;
       if (engine_->GetStats(&es)) delayState_.store(es.delayMs, std::memory_order_release);
@@ -816,7 +818,9 @@ void AecPipeline::ProcessFrames() {
   }
 }
 
-void AecPipeline::DeliverFrame(const float* clean, bool cleanValid, int64_t frameStart) {
+// `frame` is the frame in the pipeline's format (cleaned when `cancelled`).
+// `processFormat` (switch on): deliver that. Otherwise: the original bytes.
+void AecPipeline::DeliverFrame(const float* frame, bool cancelled, bool processFormat, int64_t frameStart) {
   Track& cap = captureTrack_;
   if (!deliver_ || cap.deliverSpans.empty() || !cap.resampler) {
     activeState_.store(false, std::memory_order_release);
@@ -839,28 +843,27 @@ void AecPipeline::DeliverFrame(const float* clean, bool cleanValid, int64_t fram
     uint64_t a = std::max(cap.deliveredTo, span.begin);
     if (a >= frameEnd) break;
     const uint64_t b = std::min(span.end, frameEnd);
-    if (cleanValid && a < frameBegin) {
+    if (processFormat && a < frameBegin) {
       // Mic audio no frame covered (dropped from a backlog while the worker
-      // was stalled, or cut by a resync): never lost, it goes out as captured.
+      // was stalled, or cut by a resync): never lost, it goes out unprocessed,
+      // still in the pipeline's format.
       const uint64_t r = std::min(b, frameBegin);
-      const size_t frameBytes = static_cast<size_t>(span.channels) * TypeBytes(span.type);
-      deliver_(span.bytes.data() + (a - span.begin) * frameBytes, (r - a) * frameBytes, span.rate, span.channels,
-               TypeBytes(span.type) * 8, span.type == SampleType::kFloat32);
+      DeliverConverted(span, a, r);
       uncoveredSamples_ += r - a;
       a = r;
     }
     if (b > a) {
-      if (cleanValid) {
+      if (processFormat) {
         auto outIndex = [&](uint64_t input) {
           const int64_t o = static_cast<int64_t>(std::ceil(static_cast<double>(input) / step - 1e-9)) - o0;
           return std::clamp<int64_t>(o, 0, static_cast<int64_t>(kFrameSamples));
         };
         const int64_t oa = outIndex(a), ob = outIndex(b);
         if (ob > oa) {
-          deliver_(reinterpret_cast<const uint8_t*>(clean + oa), static_cast<size_t>(ob - oa) * sizeof(float),
+          deliver_(reinterpret_cast<const uint8_t*>(frame + oa), static_cast<size_t>(ob - oa) * sizeof(float),
                    kProcessRate, 1, 32, true);
         }
-        deliveredClean = true;
+        deliveredClean = cancelled;
       } else {
         const size_t frameBytes = static_cast<size_t>(span.channels) * TypeBytes(span.type);
         deliver_(span.bytes.data() + (a - span.begin) * frameBytes, (b - a) * frameBytes, span.rate, span.channels,
@@ -876,15 +879,52 @@ void AecPipeline::DeliverFrame(const float* clean, bool cleanValid, int64_t fram
   activeState_.store(deliveredClean, std::memory_order_release);
 }
 
+// Device samples [from, to) of `span`, unprocessed, in the pipeline's format
+// (48 kHz mono float). For mic audio no processed frame covers while the
+// switch is on: so the app keeps receiving one format for the whole call.
+void AecPipeline::DeliverConverted(const Track::Span& span, uint64_t from, uint64_t to) {
+  if (!deliver_ || to <= from || span.rate <= 0) {
+    return;
+  }
+  const size_t frames = static_cast<size_t>(to - from);
+  const size_t frameBytes = static_cast<size_t>(span.channels) * TypeBytes(span.type);
+  convertMono_.assign(frames, 0.0f);
+  DownmixToMono(span.bytes.data() + (from - span.begin) * frameBytes, frames, span.channels, span.type,
+                convertMono_.data());
+  const float* out = convertMono_.data();
+  size_t count = frames;
+  if (span.rate != kProcessRate) {
+    // A short stretch on its own: a fresh resampler, with a zero tail so its
+    // look-ahead releases the last samples, cut to the stretch's length.
+    const size_t want = static_cast<size_t>(std::llround(static_cast<double>(frames) * kProcessRate / span.rate));
+    convertMono_.resize(frames + 64, 0.0f);
+    convertOut_.clear();
+    Resampler(span.rate, kProcessRate).Process(convertMono_.data(), convertMono_.size(), convertOut_);
+    convertOut_.resize(want, 0.0f);
+    out = convertOut_.data();
+    count = want;
+  }
+  if (count > 0) {
+    deliver_(reinterpret_cast<const uint8_t*>(out), count * sizeof(float), kProcessRate, 1, 32, true);
+  }
+}
+
 void AecPipeline::FlushDelivery() {
   Track& cap = captureTrack_;
+  // Switch still on (the mic stream changed or ended): the tail goes out in the
+  // pipeline's format like the rest of the call. Switched off: original bytes.
+  const bool processFormat = enabled_.load(std::memory_order_acquire);
   while (!cap.deliverSpans.empty()) {
     Track::Span& span = cap.deliverSpans.front();
     const uint64_t a = std::max(cap.deliveredTo, span.begin);
     if (deliver_ && span.end > a) {
-      const size_t frameBytes = static_cast<size_t>(span.channels) * TypeBytes(span.type);
-      deliver_(span.bytes.data() + (a - span.begin) * frameBytes, (span.end - a) * frameBytes, span.rate,
-               span.channels, TypeBytes(span.type) * 8, span.type == SampleType::kFloat32);
+      if (processFormat) {
+        DeliverConverted(span, a, span.end);
+      } else {
+        const size_t frameBytes = static_cast<size_t>(span.channels) * TypeBytes(span.type);
+        deliver_(span.bytes.data() + (a - span.begin) * frameBytes, (span.end - a) * frameBytes, span.rate,
+                 span.channels, TypeBytes(span.type) * 8, span.type == SampleType::kFloat32);
+      }
     }
     cap.deliveredTo = std::max(cap.deliveredTo, span.end);
     cap.deliverSpans.pop_front();

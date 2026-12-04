@@ -62,8 +62,10 @@ class AecPipeline {
   // Receives every processed 10 ms mic frame, on the worker thread.
   using CleanSink = std::function<void(const float* frame, size_t samples)>;
   // Delivers mic audio to the app on the worker thread, while echo
-  // cancellation is switched on: either cleaned audio (48 kHz mono float) or,
-  // when it cannot cancel, the device's original bytes unchanged.
+  // cancellation is switched on: always 48 kHz mono float, cleaned when the
+  // engine cancelled the frame and the plain mic when it could not, so the
+  // format the app receives never changes mid-call. Original device bytes go
+  // out only once the switch is off (what was still held at that moment).
   using DeliverFn = std::function<void(const uint8_t* bytes, size_t size, double sampleRate, int channels,
                                        int bitDepth, bool isFloat)>;
 
@@ -191,7 +193,8 @@ class AecPipeline {
   void ApplyPendingReset();
   void RequestReset(const std::string& reason);
   void EmitStats(const char* kind);
-  void DeliverFrame(const float* clean, bool cleanValid, int64_t frameStart);
+  void DeliverFrame(const float* frame, bool cancelled, bool processFormat, int64_t frameStart);
+  void DeliverConverted(const Track::Span& span, uint64_t from, uint64_t to);
   void FlushDelivery();
   void UpdateRouting();
   void ReportDeliveryTrouble();
@@ -212,6 +215,8 @@ class AecPipeline {
   std::atomic<bool> activeState_{false};
   std::atomic<int> delayState_{-1};
   std::atomic<uint64_t> routeFallbacks_{0};  // taken-over packets the rings could not hold
+  std::vector<float> convertMono_;  // DeliverConverted scratch (worker only)
+  std::vector<float> convertOut_;
   std::string recordFolder_;
   double recordMaxSeconds_ = 0;
 
