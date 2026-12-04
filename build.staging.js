@@ -27,6 +27,9 @@ module.exports = {
   },
   extraMetadata: {
     build_env: 'staging',
+    // Echo cancellation (audioManager.isEchoCancellationOn). On here first; production follows by
+    // flipping package.json build.extraMetadata.echo_cancellation_on once staging has proven it.
+    echo_cancellation_on: true,
     name: 'sayso-app-staging',
     // The appId above only reaches electron-builder. main.ts needs it at RUNTIME to
     // pin the Windows AppUserModelId, which names the Launch at Login registry value,
