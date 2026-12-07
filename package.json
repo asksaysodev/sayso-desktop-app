@@ -103,7 +103,8 @@
   "build": {
     "appId": "com.asksayso.app",
     "extraMetadata": {
-      "app_id": "com.asksayso.app"
+      "app_id": "com.asksayso.app",
+      "echo_cancellation_on": false
     },
     "productName": "Sayso",
     "publish": {
@@ -127,7 +128,11 @@
       "!electron/chunks/**/*",
       "!release/**/*",
       "!release-staging/**/*",
-      "!electron/mic-activity/{node_modules,src}{,/**/*}"
+      "!electron/mic-activity/{node_modules,src}{,/**/*}",
+      "!electron/native-audio/deps/**/*",
+      "!electron/native-audio/tools/**/*",
+      "!electron/native-audio/third_party/**/*",
+      "!electron/native-audio/scripts/**/*"
     ],
     "extraResources": [
       {

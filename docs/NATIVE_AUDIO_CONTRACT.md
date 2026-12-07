@@ -18,7 +18,7 @@ Read alongside [`AUDIO_MODULE_WINDOWS_ASSESSMENT.md`](./AUDIO_MODULE_WINDOWS_ASS
 
 ---
 
-## The NAN surface (14 methods)
+## The NAN surface (16 methods)
 
 `Init` (`NAN_MODULE_INIT`) must export exactly these. Names are case-sensitive.
 
@@ -42,6 +42,15 @@ Read alongside [`AUDIO_MODULE_WINDOWS_ASSESSMENT.md`](./AUDIO_MODULE_WINDOWS_ASS
 | 16 | `setForceScreenCaptureKit` | `boolean` | no (sync) — **optional, macOS**. Global override (the `force_sck_audio` company feature) |
 | 17 | `getSystemAudioPermissionStatus` | `'granted' \| 'denied' \| 'not-determined' \| 'unknown'` | no (sync) — **optional, macOS**. Never prompts |
 | 18 | `requestSystemAudioPermission` | `Promise<same union>` | yes — **optional, macOS**. Prompts only when `not-determined` |
+| 19 | `getEchoCancellationState` | `{ built, enabled, active, reason?, delayMs?, lastError? }` | no (sync) — **optional** (echo cancellation, both platforms; `reason` macOS only) |
+| 20 | `setEchoCancellationEnabled` | `void` | no (sync) — **optional, Windows**. Echo cancellation on/off |
+| 21 | `setEchoCancellation` | `{ requested, engaged, appliedLive, available }` | no (sync) — **optional, macOS**. `'off' \| 'auto' \| 'on'`; `auto` skips it on headphones |
+
+Rows 20–21 are the same switch per platform. `audioManager.applyEchoCancellationSetting()` calls
+whichever exists at each Cue start. One switch per environment: `echo_cancellation_on` in the
+packaged package.json (`build.staging.js` extraMetadata: on; production `build.extraMetadata`:
+off until staging proves it), overridden by the `ECHO_CANCELLATION_ON=1|0` env var (dev runs).
+On means macOS `auto` (skipped on headphones) and Windows on.
 
 Rows 15–18 are feature-checked by `index.js` (it returns `null` / `false` when a
 method is missing), so Windows doesn't export them. On macOS 14.4+ system audio
@@ -280,6 +289,46 @@ NOT delivered here — they travel in the start promise rejection message
 (`sck_start_timeout…`, `sck_start_canceled_by_stop…`); this channel is for
 events that occur after a promise has already settled.
 
+### `setEchoCancellationEnabled(on: boolean)` → `void`
+Runtime on/off switch for removing the prospect's voice (played on the rep's
+speakers) from the mic. Throws `TypeError` unless `on` is a boolean.
+
+- **Live.** Switching on mid-call routes the mic through the echo canceller
+  from the next packet; switching off hands back everything in flight, in
+  order, then returns delivery to the normal capture path. Either way no mic
+  audio is lost, duplicated or reordered. Also applies to later sessions.
+- **Off means today's behavior, exactly:** the mic reaches the callback with
+  the same bytes, chunks and format as a build without echo cancellation.
+- **On (Windows) means one format for the whole call: 48 kHz / 1 channel /
+  32-bit float.** Cleaned when the canceller removed echo from a frame; the plain mic,
+  in the same format, when it could not (no system audio yet, the prospect
+  silent, engine unavailable or failed). The format no longer flips each time
+  the reference goes idle.
+- Emits `aec_switched on` / `aec_switched off` on the lifecycle channel.
+- **Default: off.** Nothing changes for the app until JS calls
+  `setEchoCancellationEnabled(true)` (for example once, before the first
+  `startMicrophoneCapture`), or the module is built with
+  `SAYSO_AEC_DEFAULT_ON=1` in `binding.gyp`. See
+  [ECHO_CANCELLATION_SWITCH.md](ECHO_CANCELLATION_SWITCH.md).
+- **Optional.** `index.js` returns `false` when the native method is absent
+  (macOS today, older builds) and `true` otherwise; callers must not depend on
+  it existing.
+
+### `getEchoCancellationState()` → `{ built, enabled, active, delayMs?, lastError? }`
+Sync diagnostics, never throws, safe at any time.
+
+- `built`: the WebRTC engine is compiled in (`false` in a build without the
+  library, which passes the mic through).
+- `enabled`: the switch.
+- `active`: cleaned audio is being delivered right now. `false` while passing
+  the mic through (no reference yet, engine unavailable or failed, mic idle).
+- `delayMs`: the echo delay the engine measured (speaker → mic), when known.
+- `lastError`: the most recent `aec_failed` / `aec_engine_unavailable` event
+  since the app started, as emitted; absent when there has been none.
+
+`index.js` returns `null` when the native method is absent. Typed as
+`EchoCancellationState` in `electron/audio/IAudioProvider.ts`.
+
 ---
 
 ## Buffer format contract
@@ -311,6 +360,16 @@ route is announced on the lifecycle channel instead of via a format change:
 on the first buffer of every engine build, then
 `mic_agc_status gain_db=… speech_db=… source_channels=3` ~5s in and every ~30s
 while downmixing.
+
+**Windows with echo cancellation on:** every chunk is **48 kHz / 1 channel / 32-bit
+float**, whether the canceller cleaned it or passed the mic through (no system
+audio yet, the prospect silent, engine unavailable or failed), including across
+mic device changes. The format changes only when the switch changes: switching
+off hands back what was in flight in the device's original bytes and format,
+and the capture path continues from there. One exception: if the canceller's
+worker stalls for seconds and its queues fill (`aec_queue_full`), the capture
+thread delivers those packets itself, in the device's format. Each callback's
+`format` always describes its own `buffer`.
 
 **Windows is not required to match 48 kHz / float exactly.** Downstream
 `streaming/audioConverter.js` resamples/downmixes to the wire format
@@ -367,6 +426,17 @@ Windows/WASAPI equivalent: subscribe to `IMMNotificationClient`
 way, and re-initialize the affected capture client without interrupting the other
 path. Aim to match the "user swaps devices mid-call and Cue keeps running" bar.
 
+**Echo cancellation across device changes (Windows).** Every capture client
+(re)initialization is a new stream to the echo canceller: an input or output
+device switch, a Bluetooth profile change (e.g. 48 kHz → 16 kHz when a headset
+joins a call), a sample-rate change, sleep/wake or an audio-service restart.
+On a new stream it hands over the old stream's remaining mic audio, starts the
+canceller over (adapted state never carries across a route change) and
+re-aligns mic and system audio from their timestamps, typically within a
+second (`aec_stream_started`, `aec_engine_ready reason=…`). While system audio
+is absent the mic passes through untouched; cancellation resumes when it
+returns (`aec_reference_missing` / `aec_reference_present`).
+
 ---
 
 ## Error & observability
@@ -405,15 +475,72 @@ The bar, learned from real macOS incidents:
 - **Never free async plumbing on callback-clear (SAYSO-349).** Passing `null` to
   a callback setter clears the callback only; the `uv_async_t` handles are torn
   down on Stop, not on clear. Freeing them on clear is a use-after-free.
+- **Echo cancellation never costs mic audio.** If it cannot work (no system
+  audio, engine failure, worker stalled) the mic is delivered as captured, and
+  the reason is on the lifecycle channel (below).
 - **Distinguish transient from fatal.** A single dropped buffer or a mid-swap gap
   is transient (the resilience layer recovers — no Sentry); an unrecoverable
   teardown is fatal (`_failed` → Sentry). Labeling them keeps the signal clean.
+
+### Echo-cancellation events (Windows)
+
+On the lifecycle channel, prefixed `aec_`, `key=value` details after the name.
+Only `aec_failed` is a failure (escalated); the rest are breadcrumbs.
+
+| Event | Meaning |
+|---|---|
+| `aec_switched on\|off` | `setEchoCancellationEnabled` was called |
+| `aec_started rate=48000 frame_ms=10` | echo canceller started with the mic session |
+| `aec_stream_started path=mic\|system stream= rate=` / `aec_stream_ended … reason=` | a capture stream (re)started or ended: device change, format change, stop |
+| `aec_engine_ready engine= reason=` | canceller (re)started; `reason` says why (`mic_stream_changed`, `system_stream_changed`, `reference_lost`, `mic_timing_jump`, …) |
+| `aec_engine_unavailable reason=not_built` | build without the WebRTC library (development only; release builds refuse to build without it): mic passes through |
+| `aec_reference_present` / `aec_reference_missing reason=system_audio_not_started\|system_audio_stopped` | system audio appeared or went away; without it the mic passes through |
+| `aec_resynced path= reason=jump\|slip` | a stream's timing broke or drifted too far and was re-aligned |
+| `aec_timestamps_untrusted path= offset_s=` | a device stamps buffers on a foreign clock (seen with Remote Desktop); placed by arrival time instead |
+| `aec_clock_jumped path= shift_s=` | a device's clock stopped and resumed (seen after laptop sleep); its timestamps are shifted back by that amount |
+| `aec_backlog_dropped frames= total=` | the canceller fell over 2 s behind; those frames skipped cancellation and went out unprocessed (still 48 kHz mono float) |
+| `aec_queue_full packets= total=` | its queues filled (worker stalled for seconds); the capture thread delivered those packets directly |
+| `aec_delivery_returned_to_capture` | switched off: delivery handed back to the capture path |
+| `aec_stats …` (every 60 s) / `aec_stopped …` (session end) | mode, frames cancelled vs passed through, echo delay, echo reduction (dB), added latency, CPU per frame, drops |
+| `aec_failed reason=engine_create_failed` | the WebRTC engine would not start: mic passes through |
+| `aec_failed reason=process_error code=` | 100 frames in a row failed: engine dropped, mic passes through, retried on the next stream change |
+| `aec_failed reason=worker_start_failed code=` | the processing thread could not start: mic keeps its normal path |
 
 > Observability is a prerequisite for the device-change resilience bar above:
 > "survives a mid-call swap" is only *testable* if a failed recovery emits a
 > visible `_failed` event. Build the two together.
 
 ---
+
+### Echo-cancellation monitoring (macOS)
+
+macOS emits the same `aec_*` lifecycle vocabulary as Windows, so both platforms
+share `electron/audio/aecCallSummary.ts`, the Sentry handling in
+`audioManager.ts` and the `aec` fields in `micDiagnostics.ts`.
+
+- **Sentry warnings:** only `aec_failed`, at most once per type (event + reason)
+  per call. Nothing per chunk; `aec_stats` stays in the log.
+- **Per-call summary:** one `[Cue] Echo cancellation summary` log line when a call
+  ends, and the Sentry scope for the whole call (context `echo_cancellation`, tags
+  `aec_enabled` / `aec_active` / `aec_fallback` = `none`, `headphones`,
+  `no_reference` or `problem`). One Sentry event at the end only when echo
+  cancellation was on and hit a real problem.
+- **Mic diagnostics:** tags `aec` and `aec_built`, extra `mic_aec`.
+
+| Event | Meaning on macOS |
+|---|---|
+| `aec_switched on\|off` | `setEchoCancellation` moved between `off` and `auto` / `on` |
+| `aec_started rate=16000 frame_ms=10 setting= output=` | pipeline started with the mic session |
+| `aec_engine_ready engine=webrtc_aec3 reason=` | canceller started, or reset after a device / format change |
+| `aec_engine_unavailable reason=not_built` | built without the WebRTC library: mic keeps its normal path |
+| `aec_reference_missing reason=system_audio_not_started\|system_audio_stopped` / `aec_reference_present` | no system audio to cancel against: mic passes through. `not_started` is normal at call start |
+| `aec_bypassed reason=headphones` | `auto` mode on headphones: deliberate, not a problem |
+| `aec_queue_full path=mic\|system packets= total=` | worker stalled. `mic`: **those mic packets were lost** (Windows delivers them directly); `system`: no reference for them |
+| `aec_stats …` (every 60 s) / `aec_stopped …` (mic stop) | session totals: frames cancelled, delay, `reduction_db`, added latency, CPU, drops |
+| `aec_failed reason=engine_create_failed` | the WebRTC engine would not start: mic passes through |
+| `aec_failed reason=process_error code=` | 100 frames in a row failed; mic passes through. Re-armed by the next good frame |
+
+`echo_state` and `echo_resync` remain as log-only detail.
 
 ## Build
 
@@ -423,7 +550,15 @@ The bar, learned from real macOS incidents:
   CoreFoundation, Foundation, ScreenCaptureKit, AVFoundation, CoreMedia; C++20 /
   libc++, deployment target 11.0 (must stay below 13.0, SAYSO-A3).
 - **win** (`OS=="win"`): `src/audio_device_manager_win.cpp` + `ole32`,
-  `mmdevapi`, `ksuser`.
+  `mmdevapi`, `ksuser`; the platform-free echo-cancellation core
+  `src/aec/*.cc`, linked statically with the WebRTC audio-processing library
+  `deps/webrtc_apm/win-x64/sayso_webrtc_apm.lib` (built once with
+  `scripts/build-webrtc-apm.ps1`, VS 2022; committed with Git LFS, see
+  [WEBRTC_LIBRARY_BUILD.md](WEBRTC_LIBRARY_BUILD.md)) + `winmm`, `user32`.
+  Still one `native_audio.node`, no DLL. Packaging builds
+  (`scripts/rebuild-native-*.js`) fail when the library is missing, so a
+  release never ships without echo cancellation by accident. Licences:
+  `THIRD_PARTY_NOTICES.txt` (all permissive).
 
 Verify: `npm run rebuild-native` (macOS) or `npm run rebuild-native-win`
 (Windows) produces `build/Release/native_audio.node`.

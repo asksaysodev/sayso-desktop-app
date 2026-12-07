@@ -60,6 +60,22 @@ export interface MicDeviceSnapshot {
   state?: string | null;
 }
 
+/** Returned by getEchoCancellationState (docs/NATIVE_AUDIO_CONTRACT.md). */
+export interface EchoCancellationState {
+  /** The WebRTC engine is compiled in. Absent in older native builds. */
+  built?: boolean;
+  /** Switched on (macOS: setEchoCancellation 'auto' / 'on'). */
+  enabled: boolean;
+  /** Delivering cleaned audio right now; false while the mic passes through (e.g. no call audio). */
+  active: boolean;
+  /** macOS: why it is or isn't cancelling. Only while the echo pipeline runs. */
+  reason?: EchoReason;
+  /** Engine's echo delay estimate, ms. */
+  delayMs?: number;
+  /** Most recent failure since the app started, e.g. "aec_failed reason=process_error code=-11". */
+  lastError?: string;
+}
+
 /** SAYSO-431: snapshot returned by getMicInputDiagnostics. Tap counters cover the current (or last
  *  failed) engine build; `msSinceLast*` on the tap are process-wide. */
 export interface MicInputDiagnostics {
@@ -101,6 +117,91 @@ export type SystemAudioPermissionState = 'granted' | 'denied' | 'not-determined'
 
 export type SystemAudioBackend = 'core-audio-tap' | 'screencapturekit';
 
+export type EchoCancellationMode = 'off' | 'auto' | 'on';
+
+export interface EchoCancellationSetResult {
+  requested: EchoCancellationMode;
+  engaged: boolean;
+  appliedLive: boolean;
+  available: boolean;
+}
+
+export type EchoReason = 'active' | 'disabled' | 'headphones' | 'engine_unavailable' | 'no_reference';
+
+export interface EchoCancellationStatus {
+  requested: EchoCancellationMode;
+  engaged: boolean;
+  linked: boolean;
+  running?: boolean;
+  processing?: boolean;
+  reason?: EchoReason;
+  setting?: EchoCancellationMode;
+  output?: 'unknown' | 'speakers' | 'headphones';
+  referenceActive?: boolean;
+  engineAvailable?: boolean;
+  framesOut?: number;
+  framesNoReference?: number;
+  refWaitTimeouts?: number;
+  resyncs?: number;
+  engineResyncs?: number;
+  deviceChanges?: number;
+  gapsFilled?: number;
+  transitions?: number;
+  stepsSnapped?: number;
+  slips?: number;
+  netSlippedSamples?: number;
+  driftPpm?: number;
+  refErrorSamples?: number;
+  offsetMs?: number;
+  refBufferedMs?: number;
+  erleDb?: number;
+  apmDelayMs?: number;
+  apmCpuPct?: number;
+  micChunksDropped?: number;
+  refChunksDropped?: number;
+  concurrentPushDropped?: number;
+  sinkDelivered: number;
+  sinkDropped: number;
+}
+
+export interface EchoEngineInfo {
+  available: boolean;
+  linked: boolean;
+  version: string | null;
+}
+
+export interface OutputDeviceInfo {
+  id: number;
+  name: string;
+  uid: string;
+  transport: string;
+  transportRaw: string;
+  dataSource: string;
+  sampleRate: number;
+  kind: 'speakers' | 'headphones' | 'unknown';
+}
+
+export interface StampStats {
+  buffers: number;
+  measured: number;
+  estimated: number;
+  nonMonotonic: number;
+  gaps: number;
+  rebases: number;
+  sampleRate: number;
+  lagMs: number;
+  jitterUs: number;
+  maxJitterUs: number;
+  clockPpm: number | null;
+}
+
+export interface CaptureTimestampStats {
+  clock: string;
+  nowMs: number;
+  mic: StampStats;
+  system: StampStats;
+}
+
 export interface IAudioProvider {
   initialize(): Promise<void>;
 
@@ -110,6 +211,19 @@ export interface IAudioProvider {
 
   setForceScreenCaptureKit?(force: boolean): boolean;
   getSystemAudioBackend?(): SystemAudioBackend | null;
+  // Echo cancellation of the rep's mic. Each platform exports one switch, and audioManager's
+  // applyEchoCancellationSetting uses whichever exists. macOS: off / auto (skipped on headphones) / on.
+  setEchoCancellation?(mode: EchoCancellationMode): EchoCancellationSetResult | null;
+  // Windows (docs/ECHO_CANCELLATION_SWITCH.md): on or off. Returns whether the native module has it.
+  setEchoCancellationEnabled?(on: boolean): boolean;
+  getEchoCancellationStatus?(): EchoCancellationStatus | null;
+  /** Monitoring view of the above: cheap, sync, same shape on both platforms. */
+  getEchoCancellationState?(): EchoCancellationState | null;
+  getEchoEngineInfo?(): EchoEngineInfo | null;
+  getOutputDeviceInfo?(): OutputDeviceInfo | null;
+  startOutputDeviceWatcher?(): OutputDeviceInfo | null;
+  stopOutputDeviceWatcher?(): boolean;
+  getCaptureTimestampStats?(reset?: boolean): CaptureTimestampStats | null;
   getSystemAudioPermissionStatus?(): SystemAudioPermissionState | null;
   requestSystemAudioPermission?(): Promise<SystemAudioPermissionState | null>;
 

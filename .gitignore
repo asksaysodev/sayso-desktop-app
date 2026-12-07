@@ -9,6 +9,9 @@
 
 # Dependencies
 node_modules/
+# Also a symlink named node_modules (git worktrees link it to the main checkout's); `node_modules/`
+# with the slash only matches a directory.
+node_modules
 
 # Build artifacts
 dist/
@@ -39,6 +42,22 @@ electron/native-audio/build/*.target.mk
 electron/native-audio/build/node_gyp_bins/
 electron/native-audio/build/*.d
 electron/native-audio/build/*.o
+# WebRTC AEC static libraries, produced by electron/native-audio/scripts/build-webrtc-apm.ps1 (Windows)
+# and scripts/build-webrtc-apm.sh (macOS). Only the libraries themselves are committed (Git LFS, see
+# .gitattributes); the rest of deps/ stays out.
+electron/native-audio/deps/*
+!electron/native-audio/deps/webrtc_apm/
+electron/native-audio/deps/webrtc_apm/*
+!electron/native-audio/deps/webrtc_apm/win-x64/
+electron/native-audio/deps/webrtc_apm/win-x64/*
+!electron/native-audio/deps/webrtc_apm/win-x64/sayso_webrtc_apm.lib
+!electron/native-audio/deps/webrtc_apm/mac-arm64/
+electron/native-audio/deps/webrtc_apm/mac-arm64/*
+!electron/native-audio/deps/webrtc_apm/mac-arm64/libsayso_apm.a
+!electron/native-audio/deps/webrtc_apm/mac-x64/
+electron/native-audio/deps/webrtc_apm/mac-x64/*
+!electron/native-audio/deps/webrtc_apm/mac-x64/libsayso_apm.a
+electron/native-audio/tools/aec_wav_harness/build/
 electron/bin/ffmpeg.x86_64.bak
 electron/bin/ffmpeg
 # Sentry Config File
