@@ -1530,6 +1530,15 @@ function updateTrayMenu() {
   }
 }
 
+// Tray "Test Call Detection Widget" trigger: dev and staging builds only,
+// no-op in packaged production builds (SAYSO-720).
+const TEST_CALL_PROMPT_ENABLED = !app.isPackaged || IS_STAGING;
+
+function showTestCallPrompt() {
+  if (!TEST_CALL_PROMPT_ENABLED) return;
+  showCallDetectedPrompt({ id: `dev-${Date.now()}`, appKey: 'dev', startedAt: Date.now() });
+}
+
 // ===== GLOBAL SHORTCUTS =====
 const shortcuts = [
   {
@@ -1561,7 +1570,18 @@ const shortcuts = [
       }
     },
     keyCombination: IS_WINDOWS ? 'Alt+Shift+B' : 'Control+B'
-  }
+  },
+  // Test Call Detection Widget: same action as the tray item. macOS dev and
+  // staging builds only, so production never takes Ctrl+T from other apps.
+  ...(IS_MAC && TEST_CALL_PROMPT_ENABLED
+    ? [{
+        fn: () => {
+          if (!global.authUser) return;
+          showTestCallPrompt();
+        },
+        keyCombination: 'Control+T'
+      }]
+    : [])
 ];
 
 function setupGlobalShortcut() {
@@ -2640,8 +2660,7 @@ ipcMain.on('call-prompt:hover', (event, hovered: boolean) => {
 // Tray "Test Call Detection Widget" trigger: dev and staging builds only,
 // no-op in packaged production builds (SAYSO-720).
 ipcMain.on('dev:show-call-prompt', () => {
-  if (app.isPackaged && !IS_STAGING) return;
-  showCallDetectedPrompt({ id: `dev-${Date.now()}`, appKey: 'dev', startedAt: Date.now() });
+  showTestCallPrompt();
 });
 ipcMain.on('close-coach-window', () => {
   if (global.coachWindow && !global.coachWindow.isDestroyed()) {
