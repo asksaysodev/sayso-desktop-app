@@ -49,7 +49,7 @@ Read alongside [`AUDIO_MODULE_WINDOWS_ASSESSMENT.md`](./AUDIO_MODULE_WINDOWS_ASS
 Rows 20–21 are the same switch per platform. `audioManager.applyEchoCancellationSetting()` calls
 whichever exists at each Cue start. One switch per environment: `echo_cancellation_on` in the
 packaged package.json (`build.staging.js` extraMetadata: on; production `build.extraMetadata`:
-off until staging proves it), overridden by the `ECHO_CANCELLATION_ON=1|0` env var (dev runs).
+on since 1.4.1), overridden by the `ECHO_CANCELLATION_ON=1|0` env var (dev runs).
 On means macOS `auto` (skipped on headphones) and Windows on.
 
 Rows 15–18 are feature-checked by `index.js` (it returns `null` / `false` when a

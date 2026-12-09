@@ -27,8 +27,8 @@ module.exports = {
   },
   extraMetadata: {
     build_env: 'staging',
-    // Echo cancellation (audioManager.isEchoCancellationOn). On here first; production follows by
-    // flipping package.json build.extraMetadata.echo_cancellation_on once staging has proven it.
+    // Echo cancellation (audioManager.isEchoCancellationOn). Production has its own switch in
+    // package.json build.extraMetadata.echo_cancellation_on (on since 1.4.1).
     echo_cancellation_on: true,
     name: 'sayso-app-staging',
     // The appId above only reaches electron-builder. main.ts needs it at RUNTIME to
