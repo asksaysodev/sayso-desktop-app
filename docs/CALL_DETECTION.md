@@ -98,7 +98,7 @@ Packaged check: run `npm run package:staging`, sign in and start a Chrome call. 
 
 **Setting (SAYSO-531):** Settings > General > "Meeting detection" is `coach_settings.call_detection_prompt_enabled` (account-wide, default on). Main reads its cached copy (`callDetectionPromptEnabled` in `electron/store/cacheRegistry.ts`) synchronously, so a call never waits on the network. Unknown, a missing column, or no `coach_settings` row (404, SAYSO-446) all mean on. It gates only the prompt; the monitor keeps running.
 
-`call-ended` clears the session from the dismissed set, so the next call prompts again. Testing: the tray shows a "Test Call Detection Widget" row in `npm run dev` and staging builds (not production) that opens the prompt on demand. On macOS the same builds also register Ctrl+T as a global shortcut for it (signed in only).
+`call-ended` clears the session from the dismissed set, so the next call prompts again. Testing: the tray shows a "Test Call Detection Widget" row in `npm run dev` and staging builds (not production) that opens the prompt on demand. On macOS the same builds also register Ctrl+T as a global shortcut for it. The key is held for as long as the app runs; the prompt only opens when signed in.
 
 **Idle coach (SAYSO-566):** the lead-type dropdown is gone. The idle coach shows **Start for Seller** and **Start for Buyer** side by side (Seller first, as in the prompt) (no split: the user opened Sayso on purpose, so both choices can show at once); picking one sets the lead type and starts Cue. During the session the lead type shows read-only in the toolbar (`LeadTypeLabel.tsx`, a "Buyer" / "Seller" pill).
 

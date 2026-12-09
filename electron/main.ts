@@ -1576,6 +1576,7 @@ const shortcuts = [
   ...(IS_MAC && TEST_CALL_PROMPT_ENABLED
     ? [{
         fn: () => {
+          if (global.networkState === 'reconnecting') return;
           if (!global.authUser) return;
           showTestCallPrompt();
         },
@@ -1586,9 +1587,10 @@ const shortcuts = [
 
 function setupGlobalShortcut() {
   shortcuts.forEach(({ fn, keyCombination }) => {
-    globalShortcut.register(keyCombination, () => {
+    const registered = globalShortcut.register(keyCombination, () => {
       fn();
     });
+    if (!registered) console.warn(`[MAIN] Global shortcut ${keyCombination} is taken by another app; not registered`);
   })
 }
 
@@ -2657,8 +2659,6 @@ ipcMain.on('call-prompt:hover', (event, hovered: boolean) => {
   // which turns it back on, so a click always lands on the app behind.
   if (IS_MAC) callPromptWindow?.setIgnoreMouseEvents(hovered !== true, { forward: true });
 });
-// Tray "Test Call Detection Widget" trigger: dev and staging builds only,
-// no-op in packaged production builds (SAYSO-720).
 ipcMain.on('dev:show-call-prompt', () => {
   showTestCallPrompt();
 });
