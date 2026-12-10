@@ -12,6 +12,7 @@ import {
   markLaunchAtLoginDefaultPending,
   LAUNCH_AT_LOGIN_DEFAULT_FLAG,
   LAUNCH_AT_LOGIN_DEFAULT_PENDING,
+  MAX_LAUNCH_AT_LOGIN_DEFAULT_ATTEMPTS,
 } from '../electron/utils/launchAtLoginDefault.ts';
 
 function tempUserData(): string {
@@ -69,4 +70,35 @@ test('settling the default clears the pending retry', () => {
   markLaunchAtLoginDefaultDecided(dir);
   assert.equal(fs.existsSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING)), false);
   assert.equal(decideLaunchAtLoginDefault(dir), 'already-decided');
+});
+
+test('each attempt is counted, and retries stop at the limit', () => {
+  const dir = tempUserData();
+  fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
+  for (let i = 1; i < MAX_LAUNCH_AT_LOGIN_DEFAULT_ATTEMPTS; i++) {
+    markLaunchAtLoginDefaultPending(dir);
+    assert.equal(decideLaunchAtLoginDefault(dir), 'apply', `after attempt ${i}`);
+  }
+  markLaunchAtLoginDefaultPending(dir);
+  assert.equal(fs.readFileSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING), 'utf-8'), String(MAX_LAUNCH_AT_LOGIN_DEFAULT_ATTEMPTS));
+  assert.equal(decideLaunchAtLoginDefault(dir), 'retries-exhausted');
+});
+
+test('an unreadable attempt count never causes unbounded retries', () => {
+  const dir = tempUserData();
+  fs.writeFileSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING), 'garbage');
+  assert.equal(decideLaunchAtLoginDefault(dir), 'retries-exhausted');
+});
+
+test('the pending retry is cleared even when the flag write fails', () => {
+  const dir = tempUserData();
+  fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
+  markLaunchAtLoginDefaultPending(dir);
+  // A directory where the flag file should go makes the write throw (EISDIR).
+  fs.mkdirSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_FLAG));
+  assert.throws(() => markLaunchAtLoginDefaultDecided(dir));
+  assert.equal(fs.existsSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING)), false);
+  // Without the flag, the next launch reads as an existing install: settled, never re-registered.
+  fs.rmdirSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_FLAG));
+  assert.equal(decideLaunchAtLoginDefault(dir), 'existing-install');
 });

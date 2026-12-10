@@ -28,31 +28,35 @@ export function applyLaunchAtLoginDefault(): void {
     const decision = decideLaunchAtLoginDefault(userDataPath);
     if (decision === 'already-decided') return;
 
-    if (decision === 'existing-install') {
+    if (decision !== 'apply') {
       markLaunchAtLoginDefaultDecided(userDataPath);
-      console.log('[launch-at-login] default skipped (existing install)');
+      console.log(`[launch-at-login] default skipped (${decision})`);
       return;
     }
 
-    // Mark pending BEFORE trying, so a registration that fails (or throws) is retried
-    // next launch instead of being read as an existing install once debug-startup.log
-    // exists. A failed pending write still lets this attempt go ahead.
+    // Count the attempt BEFORE trying, so a registration that throws is retried next
+    // launch (up to the limit) instead of being read as an existing install once
+    // debug-startup.log exists. A failed pending write still lets this attempt go ahead.
     try {
       markLaunchAtLoginDefaultPending(userDataPath);
     } catch (error) {
       console.warn('[launch-at-login] could not mark the default pending:', error);
     }
 
-    // Same settings the Settings > General toggle writes (set-launch-at-login).
+    // Same settings the Settings > General toggle writes (set-launch-at-login). Only a
+    // throw is retried: once the OS has accepted the call, the default is settled even
+    // if it reports the item as off (e.g. macOS requires approval), so the app never
+    // re-registers on every launch or overrides an off the user set in the OS.
     app.setLoginItemSettings({ openAtLogin: true, openAsHidden: true });
-    if (!app.getLoginItemSettings().openAtLogin) {
-      console.warn('[launch-at-login] default not registered by the OS, will retry next launch');
-      return;
-    }
     markLaunchAtLoginDefaultDecided(userDataPath);
-    console.log('[launch-at-login] default applied (new install)');
+    if (app.getLoginItemSettings().openAtLogin) {
+      console.log('[launch-at-login] default applied (new install)');
+    } else {
+      console.warn('[launch-at-login] default registered, but the OS reports it off (left to the user)');
+    }
   } catch (error) {
-    // Not worth failing startup over. The pending marker, if written, retries it next launch.
+    // Not worth failing startup over. A throw before the default was settled leaves the
+    // pending count, which retries it next launch up to the limit.
     console.warn('[launch-at-login] applying the default failed:', error);
   }
 }
