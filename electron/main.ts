@@ -26,6 +26,8 @@ import { IS_MAC, IS_WINDOWS, ALLOW_VIBRANCY } from './utils/platform';
 import { isWindowsTaskbarLight } from './utils/windowsTrayTheme';
 import { classifyUpdaterError, isTransientNetworkError, updaterErrorMessage, READ_ONLY_VOLUME_MESSAGE } from './utils/transientErrors';
 import { sendAppVersionReport, isRefusedReport } from './utils/appVersionReport';
+import { collectDesktopHardware, isSameHardware } from './utils/desktopHardware';
+import os from 'os';
 import { enforceApplicationsFolderLocation, isOutsideApplicationsFolder } from './utils/applicationsFolder';
 import { enforceMinimumMacOSVersion } from './utils/osVersion';
 import { migrateLegacyWindowsLoginItem } from './utils/launchAtLogin';
@@ -982,16 +984,24 @@ cacheStore.initCacheManager({
     }
   },
 });
-async function reportAppVersionIfChanged(baseUrl: string, accessToken: string, storedVersion: string | null | undefined): Promise<void> {
+async function reportAppVersionIfChanged(baseUrl: string, accessToken: string, user: AuthUser): Promise<void> {
 	const runningVersion = app.getVersion();
-	if (runningVersion === storedVersion) return;
+	// SAYSO-740: the machine too, so existing installs report it on their next launch and a
+	// moved account picks up the new machine.
+	const hardware = collectDesktopHardware({
+		cpuModels: os.cpus().map((cpu) => cpu.model),
+		totalMemBytes: os.totalmem(),
+		processArch: process.arch,
+		runningUnderArm64Translation: app.runningUnderARM64Translation,
+	});
+	if (runningVersion === user.desktop_app_latest_version && isSameHardware(hardware, user.desktop_app_hardware)) return;
 	const osLabel = process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : process.platform;
-	await sendAppVersionReport(axios.put, baseUrl, accessToken, runningVersion, `${osLabel} ${process.getSystemVersion()}`);
+	await sendAppVersionReport(axios.put, baseUrl, accessToken, runningVersion, `${osLabel} ${process.getSystemVersion()}`, hardware);
 }
 
 function maybeReportAppVersion(baseUrl: string, accessToken: string, user: AuthUser | false | null): void {
 	if (!app.isPackaged || IS_STAGING || !user) return;
-	reportAppVersionIfChanged(baseUrl, accessToken, user.desktop_app_latest_version as string | null | undefined).catch((err) => {
+	reportAppVersionIfChanged(baseUrl, accessToken, user).catch((err) => {
 		console.warn('[MAIN] Failed to report app version:', err?.message);
 		if (!isRefusedReport(err) && !isTransientNetworkError(err)) Sentry.captureException(err);
 	});

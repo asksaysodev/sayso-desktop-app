@@ -22,6 +22,19 @@ test('sends { version, os } to the dedicated endpoint, without a client timestam
   assert.deepEqual(calls, [{ url: 'https://api/accounts/me/desktop-app', body: { version: '1.3.12', os: 'macOS 15.6.1' }, auth: 'Bearer tok' }]);
 });
 
+test('sends the machine hardware with the report when given (SAYSO-740)', async () => {
+  const { put, calls } = recorder([undefined]);
+  const hardware = { cpu: 'Intel(R) N50', cpuCores: 2, ramGb: 3.8, arch: 'x64' as const };
+  await sendAppVersionReport(put, 'https://api', 'tok', '1.4.2', 'Windows 10.0.26300', hardware);
+  assert.deepEqual(calls[0].body, { version: '1.4.2', os: 'Windows 10.0.26300', hardware });
+});
+
+test('the pre-711 fallback never carries hardware (that endpoint refuses unknown fields)', async () => {
+  const { put, calls } = recorder([httpError(404), undefined]);
+  await sendAppVersionReport(put, 'https://api', 'tok', '1.4.2', 'macOS 15.6.1', { cpu: 'Apple M2', cpuCores: 8, ramGb: 16, arch: 'arm64' });
+  assert.deepEqual(calls[1].body, { updateData: { desktop_app_latest_version: '1.4.2', desktop_app_os: 'macOS 15.6.1' } });
+});
+
 test('falls back to update-account when the server has no endpoint yet (404)', async () => {
   const { put, calls } = recorder([httpError(404), undefined]);
   await sendAppVersionReport(put, 'https://api', 'tok', '1.3.12', 'Windows 10.0.26200');
