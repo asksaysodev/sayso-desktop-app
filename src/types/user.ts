@@ -53,6 +53,8 @@ export interface Account {
   desktop_app_latest_version?: string | null;
   desktop_app_os?: string | null;
   desktop_app_updated_at?: string | null;
+  // SAYSO-740: the machine last reported; absent from a server before it.
+  desktop_app_hardware?: { cpu: string | null; cpuCores: number | null; ramGb: number | null; arch: string | null };
 }
 export interface OrgMemberInvite {
     email: string;
