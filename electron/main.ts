@@ -30,7 +30,7 @@ import { collectDesktopHardware, isSameHardware } from './utils/desktopHardware'
 import os from 'os';
 import { enforceApplicationsFolderLocation, isOutsideApplicationsFolder } from './utils/applicationsFolder';
 import { enforceMinimumMacOSVersion } from './utils/osVersion';
-import { applyLaunchAtLoginDefault, migrateLegacyWindowsLoginItem } from './utils/launchAtLogin';
+import { applyLaunchAtLoginDefault, migrateLegacyWindowsLoginItem, setLaunchAtLoginByUser } from './utils/launchAtLogin';
 import { getAssetPath } from './utils/assetPath';
 import { trayIconFileName, EMBEDDED_TRAY_ICONS, resolveTrayIcon, createOncePerKey } from './utils/trayIcon';
 import type { UpdateState } from './shared/update';
@@ -2406,7 +2406,7 @@ ipcMain.handle('get-launch-at-login', () => {
 });
 
 ipcMain.handle('set-launch-at-login', (_event: Electron.IpcMainInvokeEvent, enabled: boolean) => {
-  app.setLoginItemSettings({ openAtLogin: enabled, openAsHidden: true });
+  setLaunchAtLoginByUser(enabled);
 });
 
 ipcMain.handle('auth:sign-in', async (_event, { email, password }: { email: string; password: string }) => {

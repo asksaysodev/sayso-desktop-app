@@ -9,7 +9,10 @@ import path from 'node:path';
 import {
   decideLaunchAtLoginDefault,
   markLaunchAtLoginDefaultDecided,
+  markLaunchAtLoginDefaultPending,
   LAUNCH_AT_LOGIN_DEFAULT_FLAG,
+  LAUNCH_AT_LOGIN_DEFAULT_PENDING,
+  MAX_LAUNCH_AT_LOGIN_DEFAULT_ATTEMPTS,
 } from '../electron/utils/launchAtLoginDefault.ts';
 
 function tempUserData(): string {
@@ -52,4 +55,50 @@ test('the flag wins over prior-install markers', () => {
   fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
   markLaunchAtLoginDefaultDecided(dir);
   assert.equal(decideLaunchAtLoginDefault(dir), 'already-decided');
+});
+
+test('a failed first attempt is retried even after setupLogging has written its log', () => {
+  const dir = tempUserData();
+  markLaunchAtLoginDefaultPending(dir);
+  fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
+  assert.equal(decideLaunchAtLoginDefault(dir), 'apply');
+});
+
+test('settling the default clears the pending retry', () => {
+  const dir = tempUserData();
+  markLaunchAtLoginDefaultPending(dir);
+  markLaunchAtLoginDefaultDecided(dir);
+  assert.equal(fs.existsSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING)), false);
+  assert.equal(decideLaunchAtLoginDefault(dir), 'already-decided');
+});
+
+test('each attempt is counted, and retries stop at the limit', () => {
+  const dir = tempUserData();
+  fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
+  for (let i = 1; i < MAX_LAUNCH_AT_LOGIN_DEFAULT_ATTEMPTS; i++) {
+    markLaunchAtLoginDefaultPending(dir);
+    assert.equal(decideLaunchAtLoginDefault(dir), 'apply', `after attempt ${i}`);
+  }
+  markLaunchAtLoginDefaultPending(dir);
+  assert.equal(fs.readFileSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING), 'utf-8'), String(MAX_LAUNCH_AT_LOGIN_DEFAULT_ATTEMPTS));
+  assert.equal(decideLaunchAtLoginDefault(dir), 'retries-exhausted');
+});
+
+test('an unreadable attempt count never causes unbounded retries', () => {
+  const dir = tempUserData();
+  fs.writeFileSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING), 'garbage');
+  assert.equal(decideLaunchAtLoginDefault(dir), 'retries-exhausted');
+});
+
+test('the pending retry is cleared even when the flag write fails', () => {
+  const dir = tempUserData();
+  fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
+  markLaunchAtLoginDefaultPending(dir);
+  // A directory where the flag file should go makes the write throw (EISDIR).
+  fs.mkdirSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_FLAG));
+  assert.throws(() => markLaunchAtLoginDefaultDecided(dir));
+  assert.equal(fs.existsSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING)), false);
+  // Without the flag, the next launch reads as an existing install: settled, never re-registered.
+  fs.rmdirSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_FLAG));
+  assert.equal(decideLaunchAtLoginDefault(dir), 'existing-install');
 });

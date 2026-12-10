@@ -6,7 +6,11 @@
 // and writes under the new name, reports Disabled. This migration closes that gap.
 import { app } from 'electron';
 import { IS_WINDOWS } from './platform';
-import { decideLaunchAtLoginDefault, markLaunchAtLoginDefaultDecided } from './launchAtLoginDefault';
+import {
+  decideLaunchAtLoginDefault,
+  markLaunchAtLoginDefaultDecided,
+  markLaunchAtLoginDefaultPending,
+} from './launchAtLoginDefault';
 
 /**
  * SAYSO-734: turns Launch at Login on once for a new install, on both platforms.
@@ -24,14 +28,51 @@ export function applyLaunchAtLoginDefault(): void {
     const decision = decideLaunchAtLoginDefault(userDataPath);
     if (decision === 'already-decided') return;
 
-    // Same settings the Settings > General toggle writes (set-launch-at-login).
-    if (decision === 'apply') app.setLoginItemSettings({ openAtLogin: true, openAsHidden: true });
+    if (decision !== 'apply') {
+      markLaunchAtLoginDefaultDecided(userDataPath);
+      console.log(`[launch-at-login] default skipped (${decision})`);
+      return;
+    }
+
+    // Count the attempt BEFORE trying, so a registration that throws is retried next
+    // launch (up to the limit) instead of being read as an existing install once
+    // debug-startup.log exists. A failed pending write still lets this attempt go ahead.
+    try {
+      markLaunchAtLoginDefaultPending(userDataPath);
+    } catch (error) {
+      console.warn('[launch-at-login] could not mark the default pending:', error);
+    }
+
+    // Same settings the Settings > General toggle writes (set-launch-at-login). Only a
+    // throw is retried: once the OS has accepted the call, the default is settled even
+    // if it reports the item as off (e.g. macOS requires approval), so the app never
+    // re-registers on every launch or overrides an off the user set in the OS.
+    app.setLoginItemSettings({ openAtLogin: true, openAsHidden: true });
     markLaunchAtLoginDefaultDecided(userDataPath);
-    console.log(`[launch-at-login] default ${decision === 'apply' ? 'applied (new install)' : 'skipped (existing install)'}`);
+    if (app.getLoginItemSettings().openAtLogin) {
+      console.log('[launch-at-login] default applied (new install)');
+    } else {
+      console.warn('[launch-at-login] default registered, but the OS reports it off (left to the user)');
+    }
   } catch (error) {
-    // Not worth failing startup over. A failed flag write is harmless: next launch the
-    // install reads as existing (debug-startup.log), so the default is never re-applied.
+    // Not worth failing startup over. A throw before the default was settled leaves the
+    // pending count, which retries it next launch up to the limit.
     console.warn('[launch-at-login] applying the default failed:', error);
+  }
+}
+
+/**
+ * Sets Launch at Login from an explicit user choice (Settings > General, or the
+ * permissions screen) and settles the default, so a pending first-run retry can
+ * never override what the user picked.
+ */
+export function setLaunchAtLoginByUser(enabled: boolean): void {
+  app.setLoginItemSettings({ openAtLogin: enabled, openAsHidden: true });
+  if (!app.isPackaged) return;
+  try {
+    markLaunchAtLoginDefaultDecided(app.getPath('userData'));
+  } catch (error) {
+    console.warn('[launch-at-login] could not record the user choice:', error);
   }
 }
 
