@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useSessionExpiry } from "@/hooks/useSessionExpiry";
 import { useEnabledFeatures } from "@/hooks/useEnabledFeatures";
-import { LuMapPin, LuPersonStanding, LuSettings, LuZap } from "react-icons/lu";
+import { LuAudioLines, LuMapPin, LuPersonStanding, LuSettings, LuZap } from "react-icons/lu";
 import { Download } from "lucide-react";
 import CueSettings from "./components/CueSettings";
 import ScriptsSettings from "./components/ScriptsSettings";
@@ -31,6 +31,7 @@ const BASE_SIDEBAR_OPTIONS: SidebarOption[] = [
 	{ key: 'cue', label: 'Cue', icon: <LuZap /> },
     { key: 'pulse', label: 'Pulse', icon: <LuMapPin/> },
     { key: 'playbooks', label: 'Playbooks', icon: <Book /> },
+    { key: 'audio', label: 'Audio', icon: <LuAudioLines /> },
     { key: 'accessibility', label: 'Accessibility', icon: <LuPersonStanding /> },
     { key: 'software-update', label: 'Software Update', icon: <Download /> },
 ];

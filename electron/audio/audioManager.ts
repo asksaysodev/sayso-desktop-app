@@ -5,6 +5,7 @@ import { isTransientNetworkError } from '../utils/transientErrors';
 import type { IAudioProvider, AudioFormat, SystemAudioBackend, SystemAudioPermissionState, EchoCancellationMode } from './IAudioProvider';
 import * as cacheStore from '../store/cacheManager';
 import { aecCallSummaryTags, createAecCallTracker, formatAecCallSummary } from './aecCallSummary';
+import { isBuildEchoCancellationOn, shouldRunEchoCancellation } from './echoCancellationSetting';
 import { collectMicDiagnostics, installMicDiagnosticsListeners, type MicStartOrigin } from './micDiagnostics';
 import { createMicStarter, MIC_START_MAX_ATTEMPTS, type MicStartAttemptsResult } from './micStartRetry';
 import { createNewInputDetector } from './micStallIdle';
@@ -351,18 +352,16 @@ export function applySystemAudioBackendOverride(): void {
   console.log(`[Audio] System-audio backend override: ${force ? 'forcing ScreenCaptureKit' : 'none'}`);
 }
 
-// One switch per environment, so it can be proven on staging before production gets it:
+// One build switch per environment, so it can be proven on staging before production gets it:
 // `echo_cancellation_on` in the packaged package.json, set by electron-builder's extraMetadata
 // (build.staging.js for staging, package.json `build.extraMetadata` for production). The
 // ECHO_CANCELLATION_ON env var (1 / 0) overrides it, which is how a dev run (`npm run dev`, no
-// extraMetadata) turns it on.
+// extraMetadata) turns it on. The user's Settings > Audio switch must be on too (SAYSO-739).
 const appPkg = require('../../package.json') as { echo_cancellation_on?: boolean };
 
 export function isEchoCancellationOn(): boolean {
-  const env = process.env.ECHO_CANCELLATION_ON;
-  if (env === '1') return true;
-  if (env === '0') return false;
-  return appPkg.echo_cancellation_on === true;
+  const buildOn = isBuildEchoCancellationOn(process.env.ECHO_CANCELLATION_ON, appPkg.echo_cancellation_on);
+  return shouldRunEchoCancellation(buildOn, cacheStore.getValue('echoCancellationEnabled'));
 }
 
 // Both native modules start with echo cancellation off, so a build with the switch off never

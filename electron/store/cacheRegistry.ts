@@ -25,6 +25,7 @@ export interface CacheValues {
   playbooks: PlaybooksCachePayload;
   openLastUsed: boolean | null;
   callDetectionPromptEnabled: boolean;
+  echoCancellationEnabled: boolean;
 }
 
 export type CacheKey = keyof CacheValues;
@@ -49,8 +50,8 @@ export interface CacheEntryDef<T> {
   clearOn: ClearEvent[];
 
   // Whether a failed fetch arms the retry ladder: fontSize, enabledFeatures,
-  // and callDetectionPromptEnabled (a stale value would fail open on a setting
-  // the user turned off). Turning it on for the others is a one-word change.
+  // callDetectionPromptEnabled and echoCancellationEnabled (a stale value would
+  // fail open on a setting the user turned off). Turning it on for the others is a one-word change.
   retry: boolean;
 
   notify: { channel: string; target: NotifyTarget; payload: (value: T) => unknown } | null;
@@ -176,6 +177,27 @@ export const CACHE_REGISTRY: { [K in CacheKey]: CacheEntryDef<CacheValues[K]> } 
       });
       // Missing before migration 050 runs: the column's default.
       return res.data?.coachSettings?.call_detection_prompt_enabled ?? true;
+    },
+  },
+
+  // Settings > Audio "Echo cancellation" (SAYSO-739). Read synchronously by
+  // audioManager at each Cue start and when the user flips it, so no window is
+  // notified. Retried like meeting detection: a stale true would keep running
+  // echo cancellation on a PC whose user turned it off.
+  echoCancellationEnabled: {
+    fallback: true,
+    validate: (raw) => (typeof raw === 'boolean' ? raw : null),
+    persist: true,
+    clearOn: ['account-change'],
+    retry: true,
+    notify: null,
+    refresh: async (baseUrl, token) => {
+      const res = await axios.get(`${baseUrl}/sales-coach/settings`, {
+        headers: authHeaders(token),
+        timeout: SLOW_TIMEOUT_MS,
+      });
+      // Missing from a server before SAYSO-738: the column's default.
+      return res.data?.coachSettings?.echo_cancellation_enabled ?? true;
     },
   },
 };

@@ -9,6 +9,7 @@ import updateFontSize from "../services/accessibility/updateFontSize";
 import postOpenLastUsed from "../services/cue/postOpenLastUsed";
 import postPulseEnabled from "../services/cue/postPulseEnabled";
 import postCallDetectionPromptEnabled from "../services/cue/postCallDetectionPromptEnabled";
+import postEchoCancellationEnabled from "../services/cue/postEchoCancellationEnabled";
 import { setDefaultPlaybook, updatePlaybookOrder } from "@/playbookWindow/services/playbookServices";
 import { GetCoachSettingsResponse } from "../types";
 import { Playbook } from "@/playbookWindow/types";
@@ -158,6 +159,36 @@ export default function useCoachSettings() {
         },
     });
 
+    const { mutate: mutateEchoCancellationEnabled } = useMutation({
+        mutationKey: ['post-echo-cancellation-enabled'],
+        mutationFn: postEchoCancellationEnabled,
+        onMutate: async (echoCancellationEnabled: boolean) => {
+            await queryClient.cancelQueries({ queryKey: ['sales-coach-settings'] });
+            const prev = queryClient.getQueryData<GetCoachSettingsResponse>(['sales-coach-settings']);
+            if (prev) {
+                queryClient.setQueryData<GetCoachSettingsResponse>(['sales-coach-settings'], {
+                    ...prev,
+                    echo_cancellation_enabled: echoCancellationEnabled,
+                });
+            }
+            return { prev };
+        },
+        onError: (error, _val, context) => {
+            if (context?.prev !== undefined) {
+                queryClient.setQueryData(['sales-coach-settings'], context.prev);
+            }
+            Sentry.captureException(error);
+        },
+        onSuccess: (data) => {
+            // Main reads its cached copy at each Cue start; pushing the confirmed
+            // value also applies it to a call already in progress (SAYSO-739).
+            window.electron?.ipcRenderer?.send('set-echo-cancellation-enabled-cache', data.echoCancellationEnabled);
+        },
+        onSettled: () => {
+            queryClient.invalidateQueries({ queryKey: ['sales-coach-settings'] });
+        },
+    });
+
     const { mutate: mutateDefaultPlaybook } = useMutation({
         mutationKey: ['set-default-playbook'],
         mutationFn: setDefaultPlaybook,
@@ -246,6 +277,7 @@ export default function useCoachSettings() {
         mutateOpenLastUsed,
         mutatePulseEnabled,
         mutateCallDetectionPromptEnabled,
+        mutateEchoCancellationEnabled,
         mutateDefaultPlaybook,
         mutatePlaybookOrder,
     }

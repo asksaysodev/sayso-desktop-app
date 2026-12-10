@@ -30,6 +30,8 @@ export interface GetCoachSettingsResponse {
     pulse_enabled: boolean;
     // Absent until migration 050 runs (SAYSO-531); absent means true.
     call_detection_prompt_enabled?: boolean;
+    // Absent from a server before SAYSO-738; absent means true.
+    echo_cancellation_enabled?: boolean;
     playbook_order: string[];
 }
 
@@ -46,6 +48,11 @@ export interface PostPulseEnabledResponse {
 export interface PostCallDetectionPromptEnabledResponse {
     success: true;
     callDetectionPromptEnabled: boolean;
+}
+
+export interface PostEchoCancellationEnabledResponse {
+    success: true;
+    echoCancellationEnabled: boolean;
 }
 
 export type CueMode = 'condensed' | 'full';

@@ -10,6 +10,8 @@ export const LAUNCH_AT_LOGIN_DESCRIPTION = IS_WINDOWS
 
 export const MEETING_DETECTION_DESCRIPTION = 'Ask to launch Sayso when a call starts in your browser';
 
+export const ECHO_CANCELLATION_DESCRIPTION = 'Removes the other person\'s voice from your mic when you use speakers. If this is turned off, we recommend using Sayso with a headset.';
+
 export interface SettingsRegistryEntry {
     id: string;
     label: string;
@@ -64,20 +66,13 @@ export const SETTINGS_REGISTRY: SettingsRegistryEntry[] = [
         section: 'cue',
     },
     // Audio
-    // {
-    //     id: 'audio-input-device',
-    //     label: 'Input Device',
-    //     description: 'The microphone used during your call.',
-    //     keywords: ['input', 'device', 'microphone', 'mic', 'audio', 'hardware'],
-    //     section: 'audio',
-    // },
-    // {
-    //     id: 'audio-input-level',
-    //     label: 'Input Level',
-    //     description: 'Live input level from your microphone.',
-    //     keywords: ['input', 'level', 'volume', 'microphone', 'mic', 'audio', 'meter'],
-    //     section: 'audio',
-    // },
+    {
+        id: 'echo-cancellation',
+        label: 'Echo cancellation',
+        description: ECHO_CANCELLATION_DESCRIPTION,
+        keywords: ['echo', 'cancellation', 'cancel', 'audio', 'mic', 'microphone', 'speakers', 'headset', 'headphones', 'choppy', 'lag', 'feedback', 'performance'],
+        section: 'audio',
+    },
     // Scripts
     // {
     //     id: 'scripts-active',
