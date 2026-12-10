@@ -24,6 +24,10 @@ export interface PermissionRequirements {
   // screen-recording grant at process launch, so yes. Windows: no.
   relaunchOnComplete: boolean;
   systemAudio: 'audio-capture' | 'screen-recording' | 'none';
+  // Does first-run onboarding offer the Launch at Login toggle (SAYSO-734)? macOS: yes,
+  // every new user passes the screen. Windows: no, a user with the mic allowed never
+  // sees it, so the default is applied silently and lives in Settings > General.
+  launchAtLoginOption: boolean;
 }
 
 export type SystemAudioPermissionState = 'granted' | 'denied' | 'not-determined' | 'unknown';

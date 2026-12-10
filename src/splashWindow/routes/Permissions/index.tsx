@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { LuCheck, LuMic, LuLoader, LuHeadphones, LuX } from 'react-icons/lu';
 import { useNavigate } from 'react-router-dom';
+import * as SwitchPrimitives from '@radix-ui/react-switch';
 import type { PermissionRequirements, PermissionsCheckResult, SystemAudioPermissionState } from '@/types/permissions';
 import './styles.css';
 
@@ -17,8 +18,9 @@ const POLL_INTERVAL_MS = 1500;
 const GRANTED_HOLD_MS = 900;
 const LEAVE_MS = 450;
 type SuccessPhase = 'idle' | 'granted' | 'leaving' | 'done';
-// Assume the macOS shape until the first permissions-check resolves
-const DEFAULT_REQUIREMENTS: PermissionRequirements = { screen: true, relaunchOnComplete: false, systemAudio: 'audio-capture' };
+// Assume the macOS shape until the first permissions-check resolves, except the Launch at Login
+// switch, which waits for it so it never flashes in on Windows.
+const DEFAULT_REQUIREMENTS: PermissionRequirements = { screen: true, relaunchOnComplete: false, systemAudio: 'audio-capture', launchAtLoginOption: false };
 
 export default function Permissions() {
     const [perms, setPerms] = useState<PermState>({ mic: 'pending', screen: 'pending' });
@@ -115,6 +117,21 @@ export default function Permissions() {
     // Upgrading user's "Done": closing the splash is the whole action. The window's 'closed' handler in
     // main runs the post-permissions steps (and onboarding when due), same as closing it by hand.
     const handleDone = () => window.close();
+
+    // null until read from main; the switch stays hidden until then. Never on the upgrade screen:
+    // existing users keep whatever they had.
+    const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
+    const showLaunchAtLogin = requirements.launchAtLoginOption && !upgrade && launchAtLogin !== null;
+
+    useEffect(() => {
+        window.electron?.ipcRenderer?.invoke('get-launch-at-login')
+            .then((enabled: unknown) => setLaunchAtLogin(enabled === true));
+    }, []);
+
+    const handleLaunchAtLoginChange = (enabled: boolean) => {
+        setLaunchAtLogin(enabled);
+        window.electron?.ipcRenderer?.invoke('set-launch-at-login', enabled);
+    };
 
     const canComplete = perms.mic === 'granted'
         && (!needsScreen || perms.screen === 'granted' || (!liveAudio && screenOpened) || upgradeDeclined);
@@ -321,6 +338,21 @@ export default function Permissions() {
                     </div>
                     </>)}
                 </div>
+
+                {/* First-run only (SAYSO-734): main already turned Launch at Login on for this new
+                    install, so the switch reflects that and writes through the same IPC as Settings. */}
+                {showLaunchAtLogin && (
+                    <label className="perm-login-option">
+                        <span className="perm-login-text">Launch Sayso at login</span>
+                        <SwitchPrimitives.Root
+                            className="perm-switch"
+                            checked={launchAtLogin === true}
+                            onCheckedChange={handleLaunchAtLoginChange}
+                        >
+                            <SwitchPrimitives.Thumb className="perm-switch-thumb" />
+                        </SwitchPrimitives.Root>
+                    </label>
+                )}
 				
 				{ 
 					needsScreen && !liveAudio && perms.mic !== 'granted' && perms.screen !== 'granted' && (

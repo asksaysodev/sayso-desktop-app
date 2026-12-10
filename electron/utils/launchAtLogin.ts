@@ -6,6 +6,34 @@
 // and writes under the new name, reports Disabled. This migration closes that gap.
 import { app } from 'electron';
 import { IS_WINDOWS } from './platform';
+import { decideLaunchAtLoginDefault, markLaunchAtLoginDefaultDecided } from './launchAtLoginDefault';
+
+/**
+ * SAYSO-734: turns Launch at Login on once for a new install, on both platforms.
+ * Existing installs are recorded as decided and keep whatever they had.
+ *
+ * Call once at startup in whenReady(), BEFORE setupLogging(): that writes
+ * debug-startup.log, which the new-install check reads as a prior run.
+ * Unpackaged (dev) builds never register a login item.
+ */
+export function applyLaunchAtLoginDefault(): void {
+  if (!app.isPackaged) return;
+
+  try {
+    const userDataPath = app.getPath('userData');
+    const decision = decideLaunchAtLoginDefault(userDataPath);
+    if (decision === 'already-decided') return;
+
+    // Same settings the Settings > General toggle writes (set-launch-at-login).
+    if (decision === 'apply') app.setLoginItemSettings({ openAtLogin: true, openAsHidden: true });
+    markLaunchAtLoginDefaultDecided(userDataPath);
+    console.log(`[launch-at-login] default ${decision === 'apply' ? 'applied (new install)' : 'skipped (existing install)'}`);
+  } catch (error) {
+    // Not worth failing startup over. A failed flag write is harmless: next launch the
+    // install reads as existing (debug-startup.log), so the default is never re-applied.
+    console.warn('[launch-at-login] applying the default failed:', error);
+  }
+}
 
 /**
  * Re-registers a Windows login item that was written under a pre-AUMID value name.

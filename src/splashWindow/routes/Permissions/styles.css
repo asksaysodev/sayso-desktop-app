@@ -394,3 +394,77 @@
 	visibility: hidden;
 	pointer-events: none;
 }
+
+/* ── Launch at Login switch (SAYSO-734, first run on macOS) ── */
+/* Look of Animate UI's Base UI switch on the Radix primitive: a 36×20 track and a 16px thumb that
+   stretches to 19px while pressed and glides with a slight overshoot (CSS stand-in for its
+   stiffness 300 / damping 25 spring). @animate-ui/react itself needs React 19. */
+.perm-login-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    padding: 0 6px;
+    margin-bottom: 16px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.perm-login-text {
+    font-size: 13px;
+    color: rgba(255, 255, 255, 0.75);
+}
+
+.perm-switch {
+    all: unset;
+    position: relative;
+    box-sizing: border-box;
+    width: 36px;
+    height: 20px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background: rgba(255, 255, 255, 0.18);
+    cursor: pointer;
+    transition: background 0.2s;
+}
+
+.perm-switch[data-state='checked'] {
+    background: var(--sayso-success);
+}
+
+.perm-switch:focus-visible {
+    box-shadow: 0 0 0 2px rgba(2, 25, 47, 1), 0 0 0 4px rgba(33, 158, 102, 0.6);
+}
+
+.perm-switch-thumb {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    transition: left 0.42s cubic-bezier(0.34, 1.45, 0.64, 1), width 0.42s cubic-bezier(0.34, 1.45, 0.64, 1);
+}
+
+.perm-switch-thumb[data-state='checked'] {
+    left: 16px;
+}
+
+/* Pressed anywhere on the row: the thumb stretches toward the center of the track */
+.perm-login-option:active .perm-switch-thumb {
+    width: 19px;
+}
+
+.perm-login-option:active .perm-switch-thumb[data-state='checked'] {
+    left: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .perm-switch-thumb {
+        transition: none;
+    }
+}
