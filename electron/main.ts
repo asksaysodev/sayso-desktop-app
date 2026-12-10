@@ -412,6 +412,10 @@ async function loadBootSession(accessToken: string, email: string | undefined): 
     cacheStore.reportCacheFailure('callDetectionPromptEnabled', err);
     cacheStore.scheduleRetry('callDetectionPromptEnabled');
   });
+  cacheStore.refreshKey('echoCancellationEnabled', accessToken).catch((err) => {
+    cacheStore.reportCacheFailure('echoCancellationEnabled', err);
+    cacheStore.scheduleRetry('echoCancellationEnabled');
+  });
 
   const [profileResult, fontSizeResult, featuresResult] = await Promise.allSettled([
     axios.get(`${backendBaseUrl()}/accounts/${email}`, { headers, timeout: 5000 }),
@@ -478,6 +482,10 @@ authManager.on('signed-in', (state: AuthState) => {
       cacheStore.reportCacheFailure('callDetectionPromptEnabled', err);
       cacheStore.scheduleRetry('callDetectionPromptEnabled');
     });
+    cacheStore.refreshKey('echoCancellationEnabled', state.accessToken).catch((err) => {
+      cacheStore.reportCacheFailure('echoCancellationEnabled', err);
+      cacheStore.scheduleRetry('echoCancellationEnabled');
+    });
   }
 });
 
@@ -523,6 +531,10 @@ authManager.on('token-refreshed', async (state: AuthState) => {
     cacheStore.refreshKey('callDetectionPromptEnabled', state.accessToken!).catch((err) => {
       cacheStore.reportCacheFailure('callDetectionPromptEnabled', err);
       cacheStore.scheduleRetry('callDetectionPromptEnabled');
+    });
+    cacheStore.refreshKey('echoCancellationEnabled', state.accessToken!).catch((err) => {
+      cacheStore.reportCacheFailure('echoCancellationEnabled', err);
+      cacheStore.scheduleRetry('echoCancellationEnabled');
     });
     const headers = { Authorization: `Bearer ${state.accessToken}` };
     const [profileResult, fontSizeResult, featuresResult] = await Promise.allSettled([
@@ -3363,6 +3375,15 @@ ipcMain.on('set-open-last-used-cache', (_event, openLastUsed: boolean) => {
 ipcMain.on('set-call-detection-prompt-enabled-cache', (_event, enabled: boolean) => {
   cacheStore.setValue('callDetectionPromptEnabled', enabled, 'user');
   if (enabled === false) hideCallDetectedPrompt('disabled');
+});
+
+// "Echo cancellation" from Settings > Audio (SAYSO-739), sent only after the
+// POST succeeded. Applied right away: the native switch is live, so a call in
+// progress changes from the next mic packet. With no Cue running it just takes
+// effect at the next start.
+ipcMain.on('set-echo-cancellation-enabled-cache', (_event, enabled: boolean) => {
+  if (!cacheStore.setValue('echoCancellationEnabled', enabled, 'user')) return;
+  audioManager.applyEchoCancellationSetting();
 });
 
 ipcMain.handle('get-open-last-used-cache', () => {

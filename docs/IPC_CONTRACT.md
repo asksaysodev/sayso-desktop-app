@@ -150,6 +150,7 @@ The prompt is the coach window in its prompt state (SAYSO-566). `call-prompt:*` 
 | `call-prompt:hover` | send | `boolean`: pointer entered / left the pill. Pauses / resumes the auto-hide with the remaining time, and, on macOS only, turns the window's click-through off / on (Windows stays clickable: toggling it there fires a synthetic `mouseleave` that re-enables it, so clicks fell through). |
 | `dev:show-call-prompt` | send | Tray "Test Call Detection Widget" trigger (dev + staging); no-op in packaged production builds. |
 | `set-call-detection-prompt-enabled-cache` | send | Settings pushes the confirmed "Meeting detection" value into main's cache (SAYSO-531); `false` also closes an open prompt. |
+| `set-echo-cancellation-enabled-cache` | send | Settings > Audio pushes the confirmed "Echo cancellation" value into main's cache (SAYSO-739) and main applies it at once, mid-call included. Effective only when the build flag `echo_cancellation_on` is on too. |
 
 > The **channels** are universal. The window's above-full-screen behavior uses
 > `setVisibleOnAllWorkspaces` on macOS only, inside `createCallPromptWindow()`.
