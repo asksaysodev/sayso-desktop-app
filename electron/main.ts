@@ -28,7 +28,7 @@ import { classifyUpdaterError, isTransientNetworkError, updaterErrorMessage, REA
 import { sendAppVersionReport, isRefusedReport } from './utils/appVersionReport';
 import { enforceApplicationsFolderLocation, isOutsideApplicationsFolder } from './utils/applicationsFolder';
 import { enforceMinimumMacOSVersion } from './utils/osVersion';
-import { migrateLegacyWindowsLoginItem } from './utils/launchAtLogin';
+import { applyLaunchAtLoginDefault, migrateLegacyWindowsLoginItem } from './utils/launchAtLogin';
 import { getAssetPath } from './utils/assetPath';
 import { trayIconFileName, EMBEDDED_TRAY_ICONS, resolveTrayIcon, createOncePerKey } from './utils/trayIcon';
 import type { UpdateState } from './shared/update';
@@ -2090,6 +2090,9 @@ app.whenReady().then(async () => {
   // Rehome any Run value written under the pre-AUMID name (see launchAtLogin.ts).
   // Must run before the settings window can read the toggle, and it is cheap.
   migrateLegacyWindowsLoginItem(APP_ID);
+  // On by default for new installs (SAYSO-734). Must stay before setupLogging(), whose
+  // debug-startup.log is how an existing install is recognized.
+  applyLaunchAtLoginDefault();
 
   if (IS_WINDOWS && isDev) {
     app.on('browser-window-created', (_event, window) => {

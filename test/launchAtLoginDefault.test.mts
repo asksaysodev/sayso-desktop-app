@@ -1,0 +1,55 @@
+// Run: npm test
+// SAYSO-734: Launch at Login is turned on once for new installs; existing installs and
+// users who already decided are never touched.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  decideLaunchAtLoginDefault,
+  markLaunchAtLoginDefaultDecided,
+  LAUNCH_AT_LOGIN_DEFAULT_FLAG,
+} from '../electron/utils/launchAtLoginDefault.ts';
+
+function tempUserData(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'sayso-734-'));
+}
+
+test('a fresh userData folder is a new install: apply the default', () => {
+  assert.equal(decideLaunchAtLoginDefault(tempUserData()), 'apply');
+});
+
+test("Electron's own folders do not make a new install look existing", () => {
+  const dir = tempUserData();
+  for (const name of ['Cache', 'GPUCache', 'Preferences', 'Local Storage']) fs.mkdirSync(path.join(dir, name));
+  assert.equal(decideLaunchAtLoginDefault(dir), 'apply');
+});
+
+for (const marker of ['debug-startup.log', 'auth.json']) {
+  test(`${marker} from an earlier run means an existing install: leave it alone`, () => {
+    const dir = tempUserData();
+    fs.writeFileSync(path.join(dir, marker), '');
+    assert.equal(decideLaunchAtLoginDefault(dir), 'existing-install');
+  });
+}
+
+test('a logs folder from an earlier run means an existing install', () => {
+  const dir = tempUserData();
+  fs.mkdirSync(path.join(dir, 'logs'));
+  assert.equal(decideLaunchAtLoginDefault(dir), 'existing-install');
+});
+
+test('once recorded, the default is never applied again (an opt-out sticks)', () => {
+  const dir = tempUserData();
+  markLaunchAtLoginDefaultDecided(dir);
+  assert.ok(fs.existsSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_FLAG)));
+  assert.equal(decideLaunchAtLoginDefault(dir), 'already-decided');
+});
+
+test('the flag wins over prior-install markers', () => {
+  const dir = tempUserData();
+  fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
+  markLaunchAtLoginDefaultDecided(dir);
+  assert.equal(decideLaunchAtLoginDefault(dir), 'already-decided');
+});

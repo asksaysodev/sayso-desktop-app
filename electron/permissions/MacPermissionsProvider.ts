@@ -23,8 +23,8 @@ interface SystemAudioGate {
 class MacPermissionsProvider implements IPermissionsProvider {
   get requirements(): PermissionRequirements {
     return audioManager.usesCoreAudioTap()
-      ? { screen: true, relaunchOnComplete: false, systemAudio: 'audio-capture' }
-      : { screen: true, relaunchOnComplete: true, systemAudio: 'screen-recording' };
+      ? { screen: true, relaunchOnComplete: false, systemAudio: 'audio-capture', launchAtLoginOption: true }
+      : { screen: true, relaunchOnComplete: true, systemAudio: 'screen-recording', launchAtLoginOption: true };
   }
 
   private readSystemAudio(opts?: { warnIfUnavailable?: boolean }): SystemAudioGate {
