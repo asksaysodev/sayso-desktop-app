@@ -9,7 +9,9 @@ import path from 'node:path';
 import {
   decideLaunchAtLoginDefault,
   markLaunchAtLoginDefaultDecided,
+  markLaunchAtLoginDefaultPending,
   LAUNCH_AT_LOGIN_DEFAULT_FLAG,
+  LAUNCH_AT_LOGIN_DEFAULT_PENDING,
 } from '../electron/utils/launchAtLoginDefault.ts';
 
 function tempUserData(): string {
@@ -51,5 +53,20 @@ test('the flag wins over prior-install markers', () => {
   const dir = tempUserData();
   fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
   markLaunchAtLoginDefaultDecided(dir);
+  assert.equal(decideLaunchAtLoginDefault(dir), 'already-decided');
+});
+
+test('a failed first attempt is retried even after setupLogging has written its log', () => {
+  const dir = tempUserData();
+  markLaunchAtLoginDefaultPending(dir);
+  fs.writeFileSync(path.join(dir, 'debug-startup.log'), '');
+  assert.equal(decideLaunchAtLoginDefault(dir), 'apply');
+});
+
+test('settling the default clears the pending retry', () => {
+  const dir = tempUserData();
+  markLaunchAtLoginDefaultPending(dir);
+  markLaunchAtLoginDefaultDecided(dir);
+  assert.equal(fs.existsSync(path.join(dir, LAUNCH_AT_LOGIN_DEFAULT_PENDING)), false);
   assert.equal(decideLaunchAtLoginDefault(dir), 'already-decided');
 });
