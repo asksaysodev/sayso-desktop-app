@@ -3395,8 +3395,8 @@ ipcMain.on('set-call-detection-prompt-enabled-cache', (_event, enabled: boolean)
 // progress changes from the next mic packet. With no Cue running it just takes
 // effect at the next start.
 ipcMain.on('set-echo-cancellation-enabled-cache', (_event, enabled: boolean) => {
-  if (!cacheStore.setValue('echoCancellationEnabled', enabled, 'user')) return;
-  audioManager.applyEchoCancellationSetting();
+  // Stored only: Cue start applies it, so a change mid-call waits for the next session.
+  cacheStore.setValue('echoCancellationEnabled', enabled, 'user');
 });
 
 ipcMain.handle('get-open-last-used-cache', () => {
