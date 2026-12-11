@@ -10,7 +10,7 @@ export const LAUNCH_AT_LOGIN_DESCRIPTION = IS_WINDOWS
 
 export const MEETING_DETECTION_DESCRIPTION = 'Ask to launch Sayso when a call starts in your browser';
 
-export const ECHO_CANCELLATION_DESCRIPTION = 'Removes the other person\'s voice from your mic when you use speakers. If this is turned off, we recommend using Sayso with a headset.';
+export const ECHO_CANCELLATION_DESCRIPTION = 'Removes the other person’s voice from your mic when you use speakers. If this is disabled, we recommend using Sayso with headphones.';
 
 export interface SettingsRegistryEntry {
     id: string;
