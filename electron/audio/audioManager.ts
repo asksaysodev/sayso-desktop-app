@@ -368,12 +368,19 @@ export function isEchoCancellationOn(): boolean {
 // calls into them. On Windows that also keeps a dev's SAYSO_AEC_ENABLE in force.
 let lastAppliedEcho: EchoCancellationMode = 'off';
 
-// Read at each Cue start. On means `auto`: macOS skips it on headphones (nothing to cancel);
-// Windows has no such check and treats it as on.
+// Read at each Cue start, and only there: the session keeps that value to its end, matching
+// coach_sessions.echo_cancellation_enabled (server migration 075). A change made in Settings
+// mid-call applies at the next Cue start. On means `auto`: macOS skips it on headphones (nothing
+// to cancel); Windows has no such check and treats it as on.
 export function applyEchoCancellationSetting(): void {
   if (!provider) return;
   const mode: EchoCancellationMode = isEchoCancellationOn() ? 'auto' : 'off';
-  if (mode === lastAppliedEcho) return;
+  if (mode === lastAppliedEcho) {
+    // Logged at every start, so a support log always says which way a session ran. Unchanged
+    // means the native module already holds this mode: nothing to call.
+    console.log(`[Audio] Echo cancellation: ${mode !== 'off' ? 'on' : 'off'} (unchanged)`);
+    return;
+  }
   lastAppliedEcho = mode;
   // The shared index.js wrapper defines both switches on every platform and returns null / false
   // when the native module lacks one, so which exists is decided by calling, not by typeof.
