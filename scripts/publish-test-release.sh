@@ -36,6 +36,9 @@ for f in "${SOURCE_FILES[@]}"; do
   fi
 done
 
+# These binaries may predate the afterPack check.
+node scripts/shipped-env.js "${SOURCE_FILES[@]:0:2}"
+
 rm -rf "$TEST_DIR"
 mkdir -p "$TEST_DIR"
 

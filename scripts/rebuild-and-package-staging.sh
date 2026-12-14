@@ -7,6 +7,12 @@ echo "🔧 Rebuilding and packaging Sayso Staging with notarization..."
 # override existing process.env vars, so exporting VITE_* would bake the production backend URL
 # into the renderer bundle. Build credentials never go in those files (docs/PUBLISH_RELEASE.md).
 
+# Without the token the Sentry plugin only warns, and the release ships with unreadable stack traces.
+if [ -z "${SENTRY_AUTH_TOKEN:-}" ] && ! grep -qE '^SENTRY_AUTH_TOKEN=.+' .env.sentry-build-plugin 2>/dev/null; then
+  echo "❌ No SENTRY_AUTH_TOKEN. Put it in .env.sentry-build-plugin (docs/PUBLISH_RELEASE.md)."
+  exit 1
+fi
+
 APP_NAME="Sayso-Beta"
 NOTARY_PROFILE="NotaryProfile"
 RELEASE_DIR="release-staging"

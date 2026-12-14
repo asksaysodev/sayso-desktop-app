@@ -14,7 +14,7 @@ const ROOT = path.join(import.meta.dirname, '..');
 // Built at runtime so no token-shaped string sits in the repo.
 const FAKE_GH_TOKEN = `ghp_${'a1'.repeat(18)}`;
 const FAKE_SENTRY_TOKEN = `sntryu_${'b2'.repeat(32)}`;
-const PUBLIC_ENV = 'VITE_BACKEND_BASE_URL=https://api.test\nVITE_SUPABASE_URL=https://db.test\nVITE_SUPABASE_ANON_KEY=anon\n';
+const PUBLIC_ENV = "VITE_BACKEND_BASE_URL='https://api.test'\nVITE_SUPABASE_URL='https://db.test'\nVITE_SUPABASE_ANON_KEY='anon'\n";
 
 const inTempDir = async (run: (dir: string) => void | Promise<void>) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipped-env-'));
@@ -25,16 +25,21 @@ const inTempDir = async (run: (dir: string) => void | Promise<void>) => {
   }
 };
 
-/** Packs `files` the way electron-builder does and returns what the build guard finds. */
-const leaksIn = async (files: Record<string, string>) => {
+/** Packs `files` into an app.asar, puts `beside` next to it, and returns what the build guard finds. */
+const leaksIn = async (files: Record<string, string>, beside: Record<string, string> = {}) => {
   let leaks: string[] = [];
   await inTempDir(async (dir) => {
     for (const [name, content] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(dir, 'app', name)), { recursive: true });
       fs.writeFileSync(path.join(dir, 'app', name), content);
     }
-    await asar.createPackageWithOptions(path.join(dir, 'app'), path.join(dir, 'app.asar'), { dot: true });
-    leaks = findLeaks(path.join(dir, 'app.asar'));
+    const resources = path.join(dir, 'Resources');
+    await asar.createPackageWithOptions(path.join(dir, 'app'), path.join(resources, 'app.asar'), { dot: true });
+    for (const [name, content] of Object.entries(beside)) {
+      fs.mkdirSync(path.dirname(path.join(resources, name)), { recursive: true });
+      fs.writeFileSync(path.join(resources, name), content);
+    }
+    leaks = findLeaks(resources);
   });
   return leaks;
 };
@@ -45,6 +50,10 @@ test('only the allowlisted variables survive, comments included', () => {
   );
   assert.equal(content, PUBLIC_ENV);
   assert.deepEqual(dropped, ['GH_TOKEN', 'SENTRY_AUTH_TOKEN', 'VITE_ZOOM_SDK_SECRET']);
+});
+
+test('a secret in a comment after an allowed value is dropped', () => {
+  assert.equal(filterShippedEnv('VITE_SUPABASE_URL=https://db.test # SOME_SECRET=abc').content, "VITE_SUPABASE_URL='https://db.test'\n");
 });
 
 test('the build writes filtered env files into electron/', () =>
@@ -68,6 +77,16 @@ test('the build guard names the variable, not the value', async () => {
 
 test('the build guard finds a token baked into any other file', async () => {
   assert.equal((await leaksIn({ 'dist/assets/index.js': `const t="${FAKE_SENTRY_TOKEN}"` })).length, 1);
+});
+
+test('the build guard finds a token outside app.asar', async () => {
+  const leaks = await leaksIn({ 'main.js': '' }, { 'app.asar.unpacked/electron/native-audio/debug.js': FAKE_GH_TOKEN });
+  assert.deepEqual(leaks, [`a GitHub or Sentry token is inside ${path.join('app.asar.unpacked', 'electron', 'native-audio', 'debug.js')}`]);
+});
+
+test('the build guard rejects a .sentryclirc and a hand-copied env file', async () => {
+  assert.deepEqual(await leaksIn({ '.sentryclirc': 'token=x' }), ['.sentryclirc is packaged']);
+  assert.deepEqual(await leaksIn({ '.env': '# SOME_SECRET=abc' }), ['.env was not written by shipped-env.js']);
 });
 
 // A variable main.ts reads but the allowlist lacks would be missing only in packaged builds.
