@@ -2,29 +2,15 @@ import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { resolve } from 'path';
-import { copyFileSync, existsSync } from 'fs';
+import { writeShippedEnvFiles } from './scripts/shipped-env.js';
 
-// Custom plugin to copy .env files during build
+// main.ts reads electron/.env* at runtime, so those files ship inside the app.
+// Only an allowlist of variables is written there (SAYSO-777).
 const copyEnvFiles = () => {
   return {
     name: 'copy-env-files',
     writeBundle() {
-      const envFiles = ['.env', '.env.production', '.env.staging', '.env.development'];
-      const destDirs = ['dist', 'electron']; // Copy to both directories
-
-      destDirs.forEach(destDir => {
-        envFiles.forEach(envFile => {
-          const sourcePath = resolve(__dirname, envFile);
-          const destPath = resolve(__dirname, destDir, envFile);
-
-          if (existsSync(sourcePath)) {
-            copyFileSync(sourcePath, destPath);
-            console.log(`📁 Copied ${envFile} to ${destDir}/`);
-          } else {
-            console.log(`⚠️  ${envFile} not found, skipping...`);
-          }
-        });
-      });
+      writeShippedEnvFiles(__dirname);
     }
   };
 };

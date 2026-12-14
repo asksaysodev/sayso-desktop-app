@@ -122,6 +122,10 @@
     ],
     "files": [
       "**/*",
+      "!**/.env*",
+      "electron/.env",
+      "electron/.env.production",
+      "electron/.env.staging",
       "!release{,/**/*}",
       "!release-staging{,/**/*}",
       "!electron/full_recordings/**/*",
