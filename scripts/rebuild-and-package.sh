@@ -3,13 +3,13 @@ set -Eeuo pipefail
 
 echo "🔧 Rebuilding and packaging Sayso with notarization..."
 
-# Load environment variables from .env.production for production build
-if [ -f .env.production ]; then
-  export $(cat .env.production | grep -v '^#' | xargs)
-  echo "✅ Loaded environment variables from .env.production"
-elif [ -f .env ]; then
-  export $(cat .env | grep -v '^#' | xargs)
-  echo "⚠️  Using .env (fallback - .env.production not found)"
+# Vite reads .env.production by itself. Exporting it here would also export a leftover GH_TOKEN,
+# which `gh` uses over your login. Build credentials never go in that file (docs/PUBLISH_RELEASE.md).
+
+# Without the token the Sentry plugin only warns, and the release ships with unreadable stack traces.
+if [ -z "${SENTRY_AUTH_TOKEN:-}" ] && ! grep -qE '^SENTRY_AUTH_TOKEN=.+' .env.sentry-build-plugin 2>/dev/null; then
+  echo "❌ No SENTRY_AUTH_TOKEN. Put it in .env.sentry-build-plugin (docs/PUBLISH_RELEASE.md)."
+  exit 1
 fi
 
 # ---------- Config ----------

@@ -9,8 +9,12 @@ land in one draft release, which you publish once both are there.
 
 - "Developer ID Application: AskSayso, Inc." certificate in the keychain
 - Notary credentials saved as the keychain profile `NotaryProfile`
-- `.env.production` (GH_TOKEN, SENTRY_AUTH_TOKEN) and `.env.staging` in the repo root
-- `gh auth login`
+- `.env.production` and `.env.staging` in the repo root. **No credentials in them:** they feed the app
+- `.env.sentry-build-plugin` in the repo root, with one line: `SENTRY_AUTH_TOKEN=...`. The Sentry plugin reads it by itself, and it is never packaged
+- `gh auth login` (the release upload uses it; no `GH_TOKEN` needed)
+
+The repo and its releases are public, so anything inside the app is too. Only the variables listed in
+`scripts/shipped-env.js` are packaged, and the build stops if it finds a GitHub or Sentry token (SAYSO-777).
 
 ## 1. Bump and merge (skip if `staging` already has the new version)
 

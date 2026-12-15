@@ -1,8 +1,12 @@
 const { execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const { assertNoLeaks } = require('./shipped-env');
 
 exports.default = async function(context) {
+  // Every platform, so before the macOS-only guard below.
+  assertNoLeaks(context);
+
   // This hook assumes a macOS .app bundle layout and shells out to `file`/
   // `codesign` (both macOS-only) — mirrors the identical guard already used
   // by the sibling afterAllArtifactBuild hook (apply-dmg-background.js).

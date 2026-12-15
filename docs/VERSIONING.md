@@ -305,9 +305,11 @@ particular, or the workflow is not listed for dispatch at all.
 | `AZURE_CLIENT_SECRET` | Authenticode signing — see below |
 
 No `.env*` file is in git, so a clean CI checkout has none. Vite bakes the
-`VITE_*` values into the renderer and its `copy-env-files` plugin drops the file
-into `dist/` and `electron/`, from where `main.ts` reads it at runtime inside the
-asar. Without the secret the app builds fine and then points at nothing.
+`VITE_*` values into the renderer and its `copy-env-files` plugin writes the
+variables allowlisted in `scripts/shipped-env.js` into `electron/`, from where
+`main.ts` reads them at runtime inside the asar. A new variable that `main.ts`
+reads has to be added there. Without the secret the app builds fine and then
+points at nothing.
 
 Two rules for those secrets:
 
@@ -315,10 +317,10 @@ Two rules for those secrets:
   runner has no `.env`. A local `.env.staging` that only overrides the backend
   URL works on your laptop and produces a broken build in CI. `ENV_STAGING` needs
   every variable, not just the ones that differ from production.
-- **Never put `GH_TOKEN` or `SENTRY_AUTH_TOKEN` in them.** That file is packed
-  into the asar and ships to users. The release upload uses the workflow's own
-  token and the Sentry plugin reads its own environment variable. The workflow
-  fails the run if it finds either line.
+- **Never put `GH_TOKEN` or `SENTRY_AUTH_TOKEN` in them.** The release upload uses
+  the workflow's own token and the Sentry plugin reads its own environment
+  variable. The workflow fails the run if it finds either line, and on both
+  platforms the `afterPack` hook fails the build if a token reaches the asar.
 
 ### Signing
 
