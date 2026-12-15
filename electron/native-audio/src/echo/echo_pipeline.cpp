@@ -650,10 +650,11 @@ struct EchoPipeline::Impl {
   void Run() {
     // Same level as the system-audio IO queue that feeds the worker.
     if (highPriority.load(std::memory_order_acquire)) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    Clock::time_point lastPass = Clock::now();
+    // Not Clock: that one keeps counting while the Mac sleeps, and a sleep is not a stall.
+    uint64_t lastPass = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     while (running.load(std::memory_order_acquire)) {
-      const Clock::time_point pass = Clock::now();
-      mon.workerStallMaxMs = std::max(mon.workerStallMaxMs, std::chrono::duration<double, std::milli>(pass - lastPass).count());
+      const uint64_t pass = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      mon.workerStallMaxMs = std::max(mon.workerStallMaxMs, static_cast<double>(pass - lastPass) / 1e6);
       lastPass = pass;
       if (micRing.size() == 0 && refRing.size() == 0) {
         std::unique_lock<std::mutex> lk(wakeMu);

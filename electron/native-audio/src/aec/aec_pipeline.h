@@ -77,7 +77,8 @@ class AecPipeline {
     int delayMs = -1;      // engine's echo delay estimate, -1 = unknown
   };
 
-  AecPipeline(EmitFn emit, HostClockFn now);
+  // `awakeNow` has the same unit but stops while the computer sleeps, so a sleep is not a worker stall.
+  AecPipeline(EmitFn emit, HostClockFn now, HostClockFn awakeNow);
   ~AecPipeline();
   AecPipeline(const AecPipeline&) = delete;
   AecPipeline& operator=(const AecPipeline&) = delete;
@@ -204,6 +205,7 @@ class AecPipeline {
 
   const EmitFn emit_;
   const HostClockFn now_;
+  const HostClockFn awakeNow_;
   CleanSink sink_;
   DeliverFn deliver_;
   // Mic delivery routing, shared with the capture thread, lock-free: the top

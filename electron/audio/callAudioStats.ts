@@ -8,6 +8,8 @@
 const WINDOW_SECONDS = 20;
 const LOST_AUDIO_MIN_CALL_S = 20;
 const LOST_AUDIO_PCT = 90;
+const MISSED_WAKE_MS = 60_000;
+const ASLEEP_MIC_MAX_GAP_MS = 5_000;
 
 export interface CallAudioDetails {
   platform: 'mac' | 'windows';
@@ -45,14 +47,17 @@ function parseEvent(event: string) {
 /** Totals of one echo cancellation run, from its `aec_stats` / `aec_stopped` line. */
 const noEchoTotals = () => ({ micFilledMs: 0, micDroppedMs: 0, systemDroppedMs: 0, systemDroppedPackets: 0 });
 
-function newCall(startedAtMs: number) {
+function newCall() {
   return {
-    startedAtMs,
+    micOpenedAtMs: null as number | null,
     stoppedAtMs: null as number | null,
     firstMicAtMs: null as number | null,
     lastMicAtMs: 0,
     asleepSinceMs: null as number | null,
     sleptMs: 0,
+    /** Mic chunks arriving while we believe the computer is asleep: first and last of the run. */
+    asleepMicSinceMs: null as number | null,
+    asleepMicLastMs: 0,
     micMs: 0,
     micChunks: 0,
     systemMs: 0,
@@ -66,6 +71,7 @@ function newCall(startedAtMs: number) {
     echoLive: noEchoTotals(),
     workerStallMs: null as number | null,
     output: null as string | null,
+    echoWorkerStarted: false,
     priorityUnavailable: false,
     capture: null as null | { capturedMs: number; gaps: number; gapMs: number; discontinuities: number; pollGapMs: number },
   };
@@ -89,7 +95,7 @@ function worstWindowPercent(micMsBySecond: number[], callSeconds: number): numbe
 }
 
 export function createCallAudioTracker() {
-  let call = newCall(0);
+  let call = newCall();
 
   /** Time the computer was asleep is not part of the call. */
   const awake = (nowMs: number) =>
@@ -101,8 +107,19 @@ export function createCallAudioTracker() {
   };
 
   return {
-    start(nowMs: number): void {
-      call = newCall(nowMs);
+    reset(): void {
+      call = newCall();
+    },
+
+    /** The mic is open. From here a mic that delivers nothing is lost audio; before it, the call was
+     *  still connecting. */
+    micOpened(nowMs: number): void {
+      call.micOpenedAtMs ??= awake(nowMs);
+    },
+
+    /** False for a start that failed or was canceled first: there is nothing to report. */
+    hadMic(): boolean {
+      return call.micOpenedAtMs !== null || call.firstMicAtMs !== null;
     },
 
     /** The first call wins: teardown follows the stop, and must not count as lost audio. */
@@ -118,10 +135,21 @@ export function createCallAudioTracker() {
       if (call.asleepSinceMs === null) return;
       call.sleptMs += nowMs - call.asleepSinceMs;
       call.asleepSinceMs = null;
+      call.asleepMicSinceMs = null;
     },
 
     onMicChunk(durationMs: number, nowMs: number): void {
       if (call.stoppedAtMs !== null) return;
+      if (call.asleepSinceMs !== null) {
+        // The clock is stopped, so this audio doesn't count either. Steady audio for this long means
+        // the computer is awake and the OS never said so; a dark wake is shorter.
+        if (call.asleepMicSinceMs === null || nowMs - call.asleepMicLastMs > ASLEEP_MIC_MAX_GAP_MS) {
+          call.asleepMicSinceMs = nowMs;
+        }
+        call.asleepMicLastMs = nowMs;
+        if (nowMs - call.asleepMicSinceMs >= MISSED_WAKE_MS) this.wake(nowMs);
+        return;
+      }
       const now = awake(nowMs);
       if (call.firstMicAtMs === null) call.firstMicAtMs = now;
       else call.longestFreezeMs = Math.max(call.longestFreezeMs, now - call.lastMicAtMs);
@@ -171,6 +199,9 @@ export function createCallAudioTracker() {
           return;
         }
         case 'aec_started':
+          call.echoWorkerStarted = true;
+          call.output = text('output') ?? call.output;
+          return;
         case 'echo_state':
           call.output = text('output') ?? call.output;
           return;
@@ -199,7 +230,9 @@ export function createCallAudioTracker() {
     },
 
     build(details: CallAudioDetails) {
-      const startMs = call.firstMicAtMs ?? call.startedAtMs;
+      const startMs = call.firstMicAtMs ?? call.micOpenedAtMs ?? 0;
+      // macOS raises only the echo cancellation worker. Without one, the call is in neither group.
+      const priorityApplies = details.platform === 'windows' || call.echoWorkerStarted;
       const durationMs = Math.max(0, (call.stoppedAtMs ?? startMs) - startMs);
       const callSeconds = Math.floor(durationMs / 1000);
       fillSeconds(callSeconds);
@@ -218,7 +251,7 @@ export function createCallAudioTracker() {
         platform: details.platform,
         app_version: details.appVersion,
         duration_s: seconds(durationMs),
-        audio_priority: details.audioPriority && !call.priorityUnavailable,
+        audio_priority: priorityApplies ? details.audioPriority && !call.priorityUnavailable : null,
         mic: {
           captured_pct: percent(capturedMs, durationMs),
           delivered_pct: percent(deliveredMs, durationMs),

@@ -23,7 +23,8 @@ const T0 = 1_000_000;
 /** 10 ms chunks for `callSeconds`, skipping the ones `lost` says never arrived. */
 function play(callSeconds: number, lost: (chunk: number) => boolean = () => false) {
   const tracker = createCallAudioTracker();
-  tracker.start(T0);
+  tracker.reset();
+  tracker.micOpened(T0);
   for (let i = 0; i < callSeconds * 100; i++) {
     if (!lost(i)) tracker.onMicChunk(10, T0 + i * 10);
   }
@@ -74,7 +75,8 @@ test('the worst 20 seconds show a bad stretch that the whole call hides', () => 
 
 test('audio that arrives late after a freeze is a freeze, not lost audio', () => {
   const tracker = createCallAudioTracker();
-  tracker.start(T0);
+  tracker.reset();
+  tracker.micOpened(T0);
   for (let i = 0; i < 6000; i++) {
     // Chunks from 30 s to 33 s all arrive together at 33 s.
     const at = i >= 3000 && i < 3300 ? 33_000 : i * 10;
@@ -124,7 +126,8 @@ test('Windows capture thread numbers: mic only, summed over restarts', () => {
 
 test('time asleep is not lost audio', () => {
   const tracker = createCallAudioTracker();
-  tracker.start(T0);
+  tracker.reset();
+  tracker.micOpened(T0);
   for (let i = 0; i < 3000; i++) tracker.onMicChunk(10, T0 + i * 10);
   tracker.sleep(T0 + 30_000);
   tracker.wake(T0 + 630_000);
@@ -149,7 +152,8 @@ test('only the first stop counts, and chunks after it are ignored', () => {
 test('a mic that never delivers: 0%, warned about only once the call is long enough', () => {
   const at = (callSeconds: number) => {
     const tracker = createCallAudioTracker();
-    tracker.start(T0);
+    tracker.reset();
+  tracker.micOpened(T0);
     tracker.stop(T0 + callSeconds * 1000);
     return tracker.build({ ...DETAILS, echo: null });
   };
@@ -162,7 +166,8 @@ test('a mic that never delivers: 0%, warned about only once the call is long eno
 test('a new call starts from zero', () => {
   const tracker = play(60, (i) => i % 2 === 0);
   tracker.onEvent('microphone_queue_overflow dropped=1000');
-  tracker.start(T0);
+  tracker.reset();
+  tracker.micOpened(T0);
   for (let i = 0; i < 3000; i++) tracker.onMicChunk(10, T0 + i * 10);
   tracker.stop(T0 + 30_000);
   assert.equal(tracker.build(DETAILS).mic.delivered_pct, 100);
@@ -197,6 +202,53 @@ test('how busy the computer was', () => {
   assert.equal(cpuBusyPercent(before, { idle: before.idle + 25, total: before.total + 100 }), 75);
   assert.equal(cpuBusyPercent(null, before), null);
   assert.equal(cpuBusyPercent(before, before), null);
+});
+
+test('a start that fails before the mic opens has nothing to report', () => {
+  const tracker = createCallAudioTracker();
+  tracker.reset();
+  tracker.stop(T0 + 30_000);
+  assert.equal(tracker.hadMic(), false);
+  assert.equal(play(30).hadMic(), true);
+});
+
+/** 60 s of healthy audio, a sleep at 60 s, then mic audio from 660 s with no `resume`. */
+function playMissedWake(secondsAfter: number, lost: (chunk: number) => boolean = () => false) {
+  const tracker = createCallAudioTracker();
+  tracker.reset();
+  tracker.micOpened(T0);
+  for (let i = 0; i < 6000; i++) tracker.onMicChunk(10, T0 + i * 10);
+  tracker.sleep(T0 + 60_000);
+  for (let i = 0; i < secondsAfter * 100; i++) {
+    if (!lost(i)) tracker.onMicChunk(10, T0 + 660_000 + i * 10);
+  }
+  tracker.stop(T0 + 660_000 + secondsAfter * 1000);
+  return tracker.build(DETAILS);
+}
+
+test('a wake the OS never reported: steady mic audio restarts the clock, so later loss still shows', () => {
+  const healthy = playMissedWake(1860);
+  assert.equal(healthy.duration_s, 60 + 1800);
+  assert.equal(healthy.mic.delivered_pct, 100);
+  const bad = playMissedWake(1860, (i) => i % 2 === 1);
+  assert.equal(bad.duration_s, 60 + 1800);
+  assert.ok(bad.mic.delivered_pct! < 55);
+  assert.equal(lostMicAudio(bad), true);
+});
+
+test('a short dark wake is still sleep: neither its time nor its audio counts', () => {
+  const stats = playMissedWake(45);
+  assert.equal(stats.duration_s, 60);
+  assert.equal(stats.mic.delivered_pct, 100);
+  assert.equal(stats.mic.captured_pct, 100);
+});
+
+test('macOS without echo cancellation has no thread to raise: in neither priority group', () => {
+  const tracker = play(30);
+  assert.equal(tracker.build({ ...DETAILS, platform: 'mac' }).audio_priority, null);
+  tracker.onEvent('aec_started rate=16000 frame_ms=10 setting=auto output=speakers');
+  assert.equal(tracker.build({ ...DETAILS, platform: 'mac' }).audio_priority, true);
+  assert.equal(tracker.build({ ...DETAILS, platform: 'mac', audioPriority: false }).audio_priority, false);
 });
 
 test('half of the sessions raise audio priority; the dev override wins', () => {

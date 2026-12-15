@@ -115,7 +115,8 @@ int TypeBytes(SampleType type) {
 
 AecPipeline::Input::Input() : samples(kSampleRingCapacity), meta(kMetaRingCapacity), raw(kRawRingCapacity) {}
 
-AecPipeline::AecPipeline(EmitFn emit, HostClockFn now) : emit_(emit), now_(now) {
+AecPipeline::AecPipeline(EmitFn emit, HostClockFn now, HostClockFn awakeNow)
+    : emit_(emit), now_(now), awakeNow_(awakeNow) {
   captureTrack_.name = "mic";
   renderTrack_.name = "system";
   captureFrame_.resize(kFrameSamples);
@@ -335,7 +336,7 @@ void AecPipeline::EndStream(AecPath path, uint64_t streamId) {
 // ── Worker ────────────────────────────────────────────────────────────────
 
 void AecPipeline::WorkerMain() {
-  uint64_t lastPass = now_();
+  uint64_t lastPass = awakeNow_();
   for (;;) {
     {
       std::unique_lock<std::mutex> lk(stopMutex_);
@@ -343,7 +344,7 @@ void AecPipeline::WorkerMain() {
         break;
       }
     }
-    const uint64_t pass = now_();
+    const uint64_t pass = awakeNow_();
     workerStallMaxTicks_ = std::max(workerStallMaxTicks_, pass - lastPass);
     lastPass = pass;
     DrainInput(AecPath::kCapture);

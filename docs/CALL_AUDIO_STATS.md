@@ -10,7 +10,7 @@ same JSON in `coach_sessions.audio_stats`, through
 `PUT /cue/session/:id/audio-stats`. The numbers are built in
 `electron/audio/callAudioStats.ts`.
 
-Calls under 5 seconds are not saved. A call that ends with a crash, offline, by
+Calls under 5 seconds, and starts that failed before the mic opened, are not saved. A call that ends with a crash, offline, by
 signing out or by quitting may be missing too, so a null column doesn't mean a
 healthy call.
 
@@ -28,7 +28,7 @@ mic → Windows / macOS → capture → echo cancellation queue → app → serv
 | `version` | Format of this report. Raise it when a field changes meaning |
 | `platform` / `app_version` | `mac` or `windows` / desktop app version |
 | `duration_s` | First mic audio to the stop, without time asleep |
-| `audio_priority` | This call raised its audio threads' priority (below) |
+| `audio_priority` | This call raised its audio threads' priority (below). null on macOS with echo cancellation off: there is no thread to raise |
 | `mic.captured_pct` | Share of the call our capture code received from the computer |
 | `mic.delivered_pct` | Share that reached the app. **The main number.** Under 90% on a call of 20 s or more sends the Sentry warning `[Cue] Mic audio was lost during the call` |
 | `mic.worst_20s_pct` | Lowest share over any 20 seconds. Audio that arrived late doesn't count as lost. On macOS with echo cancellation on, it misses gaps filled with silence |
@@ -46,6 +46,8 @@ mic → Windows / macOS → capture → echo cancellation queue → app → serv
 | `device.cpu_busy_pct` | How busy the whole computer was over the call |
 | `device.free_ram_mb` | At the end of the call. macOS leaves out memory it can reclaim, so a low value there is normal |
 
+Time asleep counts in none of these numbers.
+
 On macOS with echo cancellation on, gaps of up to 1 second are filled with
 silence to keep the timing right. That silence reaches the app, but it counts as
 lost here (`mic_filled_ms` in the native `aec_stopped` line).
@@ -60,7 +62,8 @@ yet. So half of the sessions run with it, picked from the session id
 - **Windows:** the mic and system audio capture threads. The echo cancellation
   worker stays at normal priority, so it doesn't take CPU time from the call
   itself on a 2-core PC.
-- **macOS:** the echo cancellation worker.
+- **macOS:** the echo cancellation worker. With echo cancellation off there is
+  nothing to raise, so `audio_priority` is null and the call is in neither group.
 
 `AUDIO_PRIORITY_ON=1` or `0` replaces the split in a dev run.
 
@@ -74,6 +77,7 @@ SELECT audio_stats->>'platform' AS platform,
        count(*) FILTER (WHERE (audio_stats->'mic'->>'delivered_pct')::numeric < 90) AS calls_under_90
 FROM coach_sessions
 WHERE (audio_stats->>'duration_s')::numeric >= 60
+  AND audio_stats->>'audio_priority' IS NOT NULL
 GROUP BY 1, 2
 ORDER BY 1, 2;
 ```

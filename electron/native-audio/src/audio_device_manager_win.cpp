@@ -613,6 +613,13 @@ bool ScheduleOnce(int64_t delayMs, std::function<void()> work) {
 
 int64_t NowMs() { return static_cast<int64_t>(GetTickCount64()); }
 
+// Time the computer was running, in 100 ns units. Unlike NowMs(), it stops while the computer sleeps.
+uint64_t AwakeTimeNow() {
+  ULONGLONG ticks = 0;
+  QueryUnbiasedInterruptTime(&ticks);
+  return ticks;
+}
+
 // Reads the current default endpoint id for `flow`. Empty string on failure.
 // Caller's thread must already be CoInitializeEx'd.
 std::wstring GetDefaultEndpointId(EDataFlow flow) {
@@ -869,7 +876,7 @@ void StartAecIfEnabled() {
   }
   sayso::aec::AecPipeline* aec = g_aec.load(std::memory_order_acquire);
   if (!aec) {
-    aec = new sayso::aec::AecPipeline(EmitAecEvent, HostTimeNow);
+    aec = new sayso::aec::AecPipeline(EmitAecEvent, HostTimeNow, AwakeTimeNow);
     aec->SetDeliverySink(DeliverAecAudio);
     g_aec.store(aec, std::memory_order_release);
   }
@@ -961,8 +968,8 @@ struct StreamTiming {
   uint64_t timestampErrorFlags = 0;
   int64_t lastReportMs = 0;
   int64_t openedMs = 0;
-  int64_t lastPollMs = 0;
-  int64_t longestPollGapMs = 0;
+  uint64_t lastPoll = 0;  // AwakeTimeNow(); 0 until the capture loop starts
+  uint64_t longestPollGap = 0;
 
   // Once per stream, right after IAudioClient::Start() succeeds.
   void Begin(const char* pathName, sayso::aec::AecPath echoPath, double sampleRate) {
@@ -971,18 +978,19 @@ struct StreamTiming {
     aecPath = echoPath;
     streamId = g_nextStreamId.fetch_add(1, std::memory_order_relaxed) + 1;
     nominalRate = sampleRate;
-    lastReportMs = openedMs = lastPollMs = NowMs();
+    lastReportMs = openedMs = NowMs();
   }
 
   // Every pass of the capture loop, packet or not. A long gap means the thread itself did not get to
   // run: past the 200 ms WASAPI buffer, audio is lost. Loss without such a gap happened in Windows or
-  // the driver.
+  // the driver. Counts from the loop's first pass, so a device slow to send its first packet is not
+  // taken for a stall.
   void Poll() {
-    const int64_t now = NowMs();
-    if (now - lastPollMs > longestPollGapMs) {
-      longestPollGapMs = now - lastPollMs;
+    const uint64_t now = AwakeTimeNow();
+    if (lastPoll != 0 && now - lastPoll > longestPollGap) {
+      longestPollGap = now - lastPoll;
     }
-    lastPollMs = now;
+    lastPoll = now;
   }
 
   void Note(UINT32 framesInPacket, DWORD flags, UINT64 devicePosition, UINT64 qpcPosition) {
@@ -1042,10 +1050,10 @@ struct StreamTiming {
     char msg[256];
     snprintf(msg, sizeof(msg),
              "capture_stats path=%s open_ms=%lld captured_ms=%.0f gaps=%llu gap_ms=%.0f discontinuities=%llu "
-             "poll_gap_ms_max=%lld",
+             "poll_gap_ms_max=%llu",
              path, static_cast<long long>(NowMs() - openedMs), static_cast<double>(frames) * 1000.0 / nominalRate,
              static_cast<unsigned long long>(gapEvents), static_cast<double>(gapFrames) * 1000.0 / nominalRate,
-             static_cast<unsigned long long>(discontinuityFlags), static_cast<long long>(longestPollGapMs));
+             static_cast<unsigned long long>(discontinuityFlags), static_cast<unsigned long long>(longestPollGap / 10000));
     EmitLifecycleEvent(msg);
   }
 

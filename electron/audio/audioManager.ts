@@ -163,6 +163,7 @@ function chunkDurationMs(buffer: Buffer, format: AudioFormat): number {
 /** End of call: log the audio numbers, save them on the session, and warn Sentry when too much of
  *  the mic was lost. Never throws. */
 function reportCallAudio(sessionId: string, echo: AecCallSummary | null): void {
+  if (!callAudio.hadMic()) return;
   try {
     const cpus = os.cpus();
     const stats = callAudio.build({
@@ -251,7 +252,7 @@ function startAecCall(sessionId: string): void {
   }
   aecCall.reset(enabledNow);
   aecCallSessionId = sessionId;
-  callAudio.start(Date.now());
+  callAudio.reset();
   callCpuAtStart = sumCpuTimes(os.cpus());
   // Before the mic starts: audio threads read it as they start.
   callAudioPriority = shouldRaiseAudioPriority(process.env.AUDIO_PRIORITY_ON, sessionId);
@@ -838,6 +839,7 @@ function isCueMicStallPaused(): boolean {
     const wasAsleep = systemAsleep;
     systemAsleep = false;
     screenLocked = false;
+    callAudio.wake(Date.now());
     rebaselineCueMicStall('user_active', wasAsleep);
     return true; // the grace period starts now
   }
@@ -1330,6 +1332,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       // Happy path (first attempt works) adds no delay.
       const micStart = await startCueUserMic(sessionId, cueUserStreamingCallback, 'user', MIC_START_MAX_ATTEMPTS);
       if (!micStart.ok) throw cueMicStartError(micStart);
+      callAudio.micOpened(Date.now());
       await ensureCueUserMicDeliversJsChunks(sessionId, cueUserStreamingCallback);
 
       if (!provider) {
