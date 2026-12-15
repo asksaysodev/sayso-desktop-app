@@ -190,6 +190,8 @@ void AecPipeline::Start() {
   lateFramesReported_ = routeFallbacksReported_ = lastTroubleHost_ = 0;
   renderLastArrival_ = 0;
   referenceLateFrames_ = latencySumTicks_ = latencyMaxTicks_ = latencyFrames_ = 0;
+  captureArrivals_.clear();
+  workerStallMaxTicks_ = 0;
   processSumUs_ = processMaxUs_ = 0;
   periodLevels_ = Levels();
   sessionLevels_ = Levels();
@@ -333,6 +335,7 @@ void AecPipeline::EndStream(AecPath path, uint64_t streamId) {
 // ── Worker ────────────────────────────────────────────────────────────────
 
 void AecPipeline::WorkerMain() {
+  uint64_t lastPass = now_();
   for (;;) {
     {
       std::unique_lock<std::mutex> lk(stopMutex_);
@@ -340,6 +343,9 @@ void AecPipeline::WorkerMain() {
         break;
       }
     }
+    const uint64_t pass = now_();
+    workerStallMaxTicks_ = std::max(workerStallMaxTicks_, pass - lastPass);
+    lastPass = pass;
     DrainInput(AecPath::kCapture);
     DrainInput(AecPath::kRender);
     ProcessFrames();
@@ -431,6 +437,7 @@ void AecPipeline::BeginTrack(Track& track, const PacketMeta& meta) {
   track.packetRaw = std::move(packetRaw);
   if (&track == &captureTrack_) {
     captureSkew_ = 0;
+    captureArrivals_.clear();
   }
   track.active = true;
   track.streamId = meta.streamId;
@@ -611,6 +618,14 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
             track.resampled.size());
   track.outSamples += track.resampled.size();
   track.inSamples += meta.frames;
+  if (&track == &captureTrack_) {
+    const int64_t end = static_cast<int64_t>(track.outSamples) + track.offset;
+    // Placed back over audio already queued (a resync): the newer packet wins.
+    while (!captureArrivals_.empty() && captureArrivals_.back().first >= end) {
+      captureArrivals_.pop_back();
+    }
+    captureArrivals_.emplace_back(end, meta.arrivalHost);
+  }
 }
 
 void AecPipeline::WriteFifo(Track& track, int64_t index, const float* data, size_t n) {
@@ -707,10 +722,14 @@ void AecPipeline::ProcessFrames() {
         referenceLateFrames_++;  // gave up waiting while audio was playing
       }
     }
-    // Mic latency added by this pipeline: how long after the frame's last
-    // sample was captured it is processed.
-    if (now > frameEndHost) {
-      const uint64_t waited = now - frameEndHost;
+    // Mic latency added by this pipeline: how long after the packet holding the
+    // frame's last sample arrived the frame is processed.
+    while (!captureArrivals_.empty() && captureArrivals_.front().first < frameEnd) {
+      captureArrivals_.pop_front();
+    }
+    if (!captureArrivals_.empty()) {
+      const uint64_t arrived = captureArrivals_.front().second;
+      const uint64_t waited = now > arrived ? now - arrived : 0;
       latencySumTicks_ += waited;
       latencyMaxTicks_ = std::max(latencyMaxTicks_, waited);
       latencyFrames_++;
@@ -999,13 +1018,14 @@ void AecPipeline::EmitStats(const char* kind) {
   // Session totals: mic latency added by the pipeline, and processing cost.
   const std::string cost = Fmt(
       " latency_ms_avg=%.1f latency_ms_max=%.1f ref_late_frames=%llu process_us_avg=%.0f process_us_max=%llu"
-      " enabled=%d delivering_clean=%d route_fallbacks=%llu uncovered_ms=%llu",
+      " enabled=%d delivering_clean=%d route_fallbacks=%llu uncovered_ms=%llu worker_stall_ms_max=%.0f",
       latencyFrames_ ? static_cast<double>(latencySumTicks_) / latencyFrames_ / 10000.0 : 0.0,
       static_cast<double>(latencyMaxTicks_) / 10000.0, static_cast<unsigned long long>(referenceLateFrames_),
       captureFrames_ ? static_cast<double>(processSumUs_) / captureFrames_ : 0.0,
       static_cast<unsigned long long>(processMaxUs_), enabled_.load() ? 1 : 0, activeState_.load() ? 1 : 0,
       static_cast<unsigned long long>(routeFallbacks_.load()),
-      static_cast<unsigned long long>(uncoveredSamples_ * 1000 / kProcessRate));
+      static_cast<unsigned long long>(uncoveredSamples_ * 1000 / kProcessRate),
+      static_cast<double>(workerStallMaxTicks_) / 10000.0);
   periodLevels_ = Levels();
 
   emit_(Fmt("%s mode=%s capture_frames=%llu aec_frames=%llu passthrough_frames=%llu ref_missing_ms=%llu "

@@ -100,6 +100,8 @@ class EchoPipeline {
   void SetSetting(Setting setting);
   void SetOutputKind(OutputKind kind);
   void NotifyDeviceChange();
+  // Runs the worker at the system-audio IO queue's priority. Applies at the next Start().
+  void SetHighPriority(bool on);
   PipelineStats GetStats() const;
 
  private:

@@ -43,8 +43,10 @@ const FALLBACK_EVENTS = new Set([
   'aec_queue_full',          // worker stalled: delivered directly (Windows); packets lost (macOS)
 ]);
 
-/** Fallbacks that mean something went wrong, rather than "nothing to cancel yet". */
-const PROBLEM_EVENTS = new Set(['aec_failed', 'aec_engine_unavailable', 'aec_backlog_dropped', 'aec_queue_full']);
+/** Fallbacks that mean echo cancellation itself failed, rather than "nothing to cancel yet". Falling
+ *  behind for a moment is not one: whether it cost mic audio is for callAudioStats.ts to say
+ *  (SAYSO-737: 0.1 s of dropped reference raised the same warning as a third of a call lost). */
+const PROBLEM_EVENTS = new Set(['aec_failed', 'aec_engine_unavailable']);
 
 export interface AecCallSummary {
   /** Switched on at any point in the call. */
@@ -63,7 +65,7 @@ export interface AecCallSummary {
   /** `event:reason` -> how many times, e.g. `aec_reference_missing:system_audio_not_started: 1`. */
   fallbacks: Record<string, number>;
   lastError: string | null;
-  /** A failure or dropped audio happened (not just a missing reference). */
+  /** Echo cancellation failed (not just a missing reference, or falling behind). */
   hadProblem: boolean;
 }
 
@@ -186,6 +188,7 @@ export function formatAecCallSummary(s: AecCallSummary): string {
 export function aecCallSummaryTags(s: AecCallSummary): Record<string, string> {
   const keys = Object.keys(s.fallbacks);
   const fallback = s.hadProblem ? 'problem'
+    : keys.some((key) => key.startsWith('aec_queue_full') || key.startsWith('aec_backlog_dropped')) ? 'fell_behind'
     : keys.some((key) => key.startsWith('aec_reference_missing')) ? 'no_reference'
     : keys.length > 0 ? 'headphones'
     : 'none';

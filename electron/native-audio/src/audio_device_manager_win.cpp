@@ -104,6 +104,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <avrt.h>
 #include <endpointvolume.h>
 #include <ksmedia.h>
 #include <threadpoolapiset.h>
@@ -906,6 +907,36 @@ const int64_t kStreamTimingReportIntervalMs = 60000;
 // Shorter spans make the measured rate mostly packet-timing jitter.
 const double kMinRateSpanSeconds = 1.0;
 
+// setAudioPriority (SAYSO-737): read when a capture thread starts, so a change applies to the next one.
+std::atomic<bool> g_audioPriority{false};
+
+// Runs the current capture thread at Windows' audio priority (MMCSS) for as long as it lives, so a
+// busy CPU is less likely to keep it from emptying the 200 ms WASAPI buffer in time. These threads
+// only copy packets. The echo cancellation worker stays at normal priority: on a 2-core PC it would
+// take that CPU time from the call itself.
+struct CapturePriority {
+  HANDLE task = nullptr;
+
+  explicit CapturePriority(const char* path) {
+    if (!g_audioPriority.load(std::memory_order_acquire)) {
+      return;
+    }
+    DWORD taskIndex = 0;
+    task = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+    if (!task) {
+      EmitLifecycleEvent(std::string("audio_priority_unavailable path=") + path +
+                         " code=" + std::to_string(GetLastError()));
+    }
+  }
+  ~CapturePriority() {
+    if (task) {
+      AvRevertMmThreadCharacteristics(task);
+    }
+  }
+  CapturePriority(const CapturePriority&) = delete;
+  CapturePriority& operator=(const CapturePriority&) = delete;
+};
+
 struct StreamTiming {
   const char* path = "";   // lifecycle event prefix: "mic" or "sys_audio"
   sayso::aec::AecPath aecPath = sayso::aec::AecPath::kCapture;
@@ -929,6 +960,9 @@ struct StreamTiming {
   uint64_t discontinuityFlags = 0;
   uint64_t timestampErrorFlags = 0;
   int64_t lastReportMs = 0;
+  int64_t openedMs = 0;
+  int64_t lastPollMs = 0;
+  int64_t longestPollGapMs = 0;
 
   // Once per stream, right after IAudioClient::Start() succeeds.
   void Begin(const char* pathName, sayso::aec::AecPath echoPath, double sampleRate) {
@@ -937,7 +971,18 @@ struct StreamTiming {
     aecPath = echoPath;
     streamId = g_nextStreamId.fetch_add(1, std::memory_order_relaxed) + 1;
     nominalRate = sampleRate;
-    lastReportMs = NowMs();
+    lastReportMs = openedMs = lastPollMs = NowMs();
+  }
+
+  // Every pass of the capture loop, packet or not. A long gap means the thread itself did not get to
+  // run: past the 200 ms WASAPI buffer, audio is lost. Loss without such a gap happened in Windows or
+  // the driver.
+  void Poll() {
+    const int64_t now = NowMs();
+    if (now - lastPollMs > longestPollGapMs) {
+      longestPollGapMs = now - lastPollMs;
+    }
+    lastPollMs = now;
   }
 
   void Note(UINT32 framesInPacket, DWORD flags, UINT64 devicePosition, UINT64 qpcPosition) {
@@ -981,11 +1026,27 @@ struct StreamTiming {
   // When the stream's thread stops polling it.
   void End() {
     Report("timing_final");
+    ReportCapture();
     if (sayso::aec::AecPipeline* aec = g_aec.load(std::memory_order_acquire)) {
       if (streamId != 0) {
         aec->EndStream(aecPath, streamId);
       }
     }
+  }
+
+  // One line per stream, always on: what this thread received from Windows (docs/CALL_AUDIO_STATS.md).
+  void ReportCapture() const {
+    if (streamId == 0 || nominalRate <= 0) {
+      return;
+    }
+    char msg[256];
+    snprintf(msg, sizeof(msg),
+             "capture_stats path=%s open_ms=%lld captured_ms=%.0f gaps=%llu gap_ms=%.0f discontinuities=%llu "
+             "poll_gap_ms_max=%lld",
+             path, static_cast<long long>(NowMs() - openedMs), static_cast<double>(frames) * 1000.0 / nominalRate,
+             static_cast<unsigned long long>(gapEvents), static_cast<double>(gapFrames) * 1000.0 / nominalRate,
+             static_cast<unsigned long long>(discontinuityFlags), static_cast<long long>(longestPollGapMs));
+    EmitLifecycleEvent(msg);
   }
 
   // No-op unless SAYSO_AEC_DIAG=1. `kind` is "timing" (periodic) or "timing_final".
@@ -1057,6 +1118,7 @@ DWORD WINAPI MicCaptureThreadProc(LPVOID param) {
     SetEvent(ctx->readyEvent);
     return 0;
   }
+  const CapturePriority priority("mic");
 
   IMMDevice* device = nullptr;
   IAudioClient* audioClient = nullptr;
@@ -1249,6 +1311,7 @@ DWORD WINAPI MicCaptureThreadProc(LPVOID param) {
   // access (ctx may already be freed by the JS thread by this point). Runs
   // until Stop signals stopEventLocal.
   while (WaitForSingleObject(stopEventLocal, 5) != WAIT_OBJECT_0) {
+    timing.Poll();
     UINT32 packetLength = 0;
     if (FAILED(captureClient->GetNextPacketSize(&packetLength))) {
       break;
@@ -1444,8 +1507,10 @@ DWORD WINAPI MicPollOnlyThreadProc(LPVOID param) {
   delete p;
 
   HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const CapturePriority priority("mic");
 
   while (WaitForSingleObject(stopEvent, 5) != WAIT_OBJECT_0) {
+    timing.Poll();
     UINT32 packetLength = 0;
     if (FAILED(captureClient->GetNextPacketSize(&packetLength))) {
       break;
@@ -2245,6 +2310,7 @@ DWORD WINAPI LoopbackCaptureThreadProc(LPVOID param) {
     SettleLoopbackStart(gen, true, "sys_audio_com_init_failed");
     return 0;
   }
+  const CapturePriority priority("sys_audio");
 
   IMMDevice* device = nullptr;
   IAudioClient* audioClient = nullptr;
@@ -2353,6 +2419,7 @@ DWORD WINAPI LoopbackCaptureThreadProc(LPVOID param) {
   // `pending` access (it may be freed by the JS-thread settle callback at
   // any moment now). Runs until Stop signals stopEventLocal.
   while (WaitForSingleObject(stopEventLocal, 5) != WAIT_OBJECT_0) {
+    timing.Poll();
     UINT32 packetLength = 0;
     if (FAILED(captureClient->GetNextPacketSize(&packetLength))) {
       break;
@@ -2507,8 +2574,10 @@ DWORD WINAPI LoopbackPollOnlyThreadProc(LPVOID param) {
   delete p;
 
   HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const CapturePriority priority("sys_audio");
 
   while (WaitForSingleObject(stopEvent, 5) != WAIT_OBJECT_0) {
+    timing.Poll();
     UINT32 packetLength = 0;
     if (FAILED(captureClient->GetNextPacketSize(&packetLength))) {
       break;
@@ -3778,6 +3847,16 @@ NAN_METHOD(SetEchoCancellationEnabled) {
   EmitLifecycleEvent(g_aecRequested ? "aec_switched on" : "aec_switched off");
 }
 
+// setAudioPriority(on: boolean) -> undefined. Additive (SAYSO-737). Capture threads started from now
+// on run at Windows' audio priority; ones already running keep theirs.
+NAN_METHOD(SetAudioPriority) {
+  if (info.Length() < 1 || !info[0]->IsBoolean()) {
+    Nan::ThrowTypeError("setAudioPriority(on: boolean)");
+    return;
+  }
+  g_audioPriority.store(Nan::To<bool>(info[0]).FromJust(), std::memory_order_release);
+}
+
 // getEchoCancellationState() -> { built, enabled, active, delayMs?, lastError? }.
 // Sync, never throws. built = the WebRTC engine is compiled in. active =
 // currently delivering cleaned audio (false while passing the mic through for
@@ -3876,6 +3955,8 @@ NAN_MODULE_INIT(Init) {
            Nan::GetFunction(Nan::New<v8::FunctionTemplate>(SetLifecycleEventCallback)).ToLocalChecked());
   Nan::Set(target, Nan::New("setEchoCancellationEnabled").ToLocalChecked(),
            Nan::GetFunction(Nan::New<v8::FunctionTemplate>(SetEchoCancellationEnabled)).ToLocalChecked());
+  Nan::Set(target, Nan::New("setAudioPriority").ToLocalChecked(),
+           Nan::GetFunction(Nan::New<v8::FunctionTemplate>(SetAudioPriority)).ToLocalChecked());
   Nan::Set(target, Nan::New("getEchoCancellationState").ToLocalChecked(),
            Nan::GetFunction(Nan::New<v8::FunctionTemplate>(GetEchoCancellationState)).ToLocalChecked());
   Nan::Set(target, Nan::New("getMicInputDiagnostics").ToLocalChecked(),

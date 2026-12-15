@@ -4674,6 +4674,9 @@ static void SaysoEchoOnOutputChanged(const SaysoOutputDevice& d, const std::stri
     g_echoPipe->NotifyDeviceChange();
 }
 
+// setAudioPriority (SAYSO-737): read when the echo cancellation worker starts.
+static std::atomic<bool> g_audioPriority{false};
+
 static void SaysoEchoEngage() {
     using namespace sayso::echo;
     const Setting want = (Setting)g_echoRequested.load();
@@ -4694,6 +4697,7 @@ static void SaysoEchoEngage() {
         g_echoPipe = new EchoPipeline(SaysoEchoFrameSink, cfg);
     }
     g_echoPipe->SetSetting(want);
+    g_echoPipe->SetHighPriority(g_audioPriority.load(std::memory_order_acquire));
     SaysoOutputDevice out;
     const bool haveOut = SaysoQueryDefaultOutputDevice(out);
     g_echoPipe->SetOutputKind(haveOut ? out.kind : OutputKind::kUnknown);
@@ -4724,6 +4728,17 @@ static void SaysoEchoDisengage() {
     }
     if (!g_devWatchUserStarted.load()) SaysoDevWatchStop();
     SaysoAudioPipeDiscardPending(g_micAudioPipe);
+}
+
+// setAudioPriority(on: boolean) -> undefined. Applies from the next mic start. Here it raises only
+// the echo cancellation worker: the system-audio queues already ask for high priority, and the mic
+// tap's thread belongs to AVAudioEngine.
+NAN_METHOD(SetAudioPriority) {
+    if (info.Length() < 1 || !info[0]->IsBoolean()) {
+        Nan::ThrowTypeError("setAudioPriority(on: boolean)");
+        return;
+    }
+    g_audioPriority.store(Nan::To<bool>(info[0]).FromJust(), std::memory_order_release);
 }
 
 NAN_METHOD(SetEchoCancellation) {
@@ -4919,6 +4934,8 @@ NAN_MODULE_INIT(Init) {
              Nan::GetFunction(Nan::New<FunctionTemplate>(GetCaptureTimestampStats)).ToLocalChecked());
     Nan::Set(target, Nan::New("setEchoCancellation").ToLocalChecked(),
              Nan::GetFunction(Nan::New<FunctionTemplate>(SetEchoCancellation)).ToLocalChecked());
+    Nan::Set(target, Nan::New("setAudioPriority").ToLocalChecked(),
+             Nan::GetFunction(Nan::New<FunctionTemplate>(SetAudioPriority)).ToLocalChecked());
     Nan::Set(target, Nan::New("getEchoCancellationState").ToLocalChecked(),
              Nan::GetFunction(Nan::New<FunctionTemplate>(GetEchoCancellationState)).ToLocalChecked());
     Nan::Set(target, Nan::New("getEchoCancellationStatus").ToLocalChecked(),
