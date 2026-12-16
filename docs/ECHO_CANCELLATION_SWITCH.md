@@ -155,13 +155,13 @@ before the prospect's audio does.
 
 In Sentry, the same summary sits on the scope for the whole call, so **any
 event during the call** carries it: context `echo_cancellation` and tags
-`aec_enabled`, `aec_active`, `aec_fallback` (`none`, `no_reference` or
-`problem`). This sends nothing by itself. One Sentry event,
+`aec_enabled`, `aec_active`, `aec_fallback` (`none`, `no_reference`,
+`fell_behind` or `problem`). This sends nothing by itself. One Sentry event,
 `[Cue] Echo cancellation fell back during the call` (warning), is sent at the
-end of a call **only** when echo cancellation was on and fell back for a real
-problem: a failure, a build without the library, or audio that skipped
-cancellation (`aec_backlog_dropped`, `aec_queue_full`). Calls with echo
-cancellation off, and calls that went normally, send nothing.
+end of a call **only** when echo cancellation was on and failed, or the build
+lacks the library. Falling behind (`aec_backlog_dropped`, `aec_queue_full`) is
+counted in the summary but sends nothing by itself. Lost mic audio has its own
+warning, with echo cancellation on or off: [CALL_AUDIO_STATS.md](CALL_AUDIO_STATS.md).
 
 The 60-second `aec_stats` lines stay in the app log only.
 

@@ -51,7 +51,19 @@ test('a failure type reaches Sentry once per call, and again in the next call', 
   assert.equal(call.shouldReport(failed), true);
 });
 
-test('failures and dropped audio count as problems, with the last error kept', () => {
+test('falling behind for a moment is counted, but is not a failure (SAYSO-737)', () => {
+  const call = createAecCallTracker();
+  call.reset(true);
+  call.onEvent('aec_queue_full path=system packets=10 total=10');
+  call.onEvent('aec_backlog_dropped frames=48 total=48');
+  const s = call.summary();
+  assert.ok(s);
+  assert.equal(s.hadProblem, false);
+  assert.deepEqual(s.fallbacks, { aec_queue_full: 1, aec_backlog_dropped: 1 });
+  assert.equal(aecCallSummaryTags(s).aec_fallback, 'fell_behind');
+});
+
+test('failures count as problems, with the last error kept', () => {
   const call = createAecCallTracker();
   call.reset(true);
   call.onEvent('aec_failed reason=process_error code=-11');

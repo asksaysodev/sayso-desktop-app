@@ -325,6 +325,18 @@ class AudioDeviceManager {
     nativeAudio.setEchoCancellationEnabled(Boolean(on));
     return true;
   }
+
+  /**
+   * Raise the priority of the audio threads started from now on (optional; SAYSO-737).
+   * Windows: the capture threads. macOS: the echo cancellation worker.
+   * @param {boolean} on
+   * @returns {boolean} whether the native module has the switch
+   */
+  setAudioPriority(on) {
+    if (typeof nativeAudio.setAudioPriority !== 'function') return false;
+    nativeAudio.setAudioPriority(Boolean(on));
+    return true;
+  }
 }
 
 module.exports = new AudioDeviceManager();

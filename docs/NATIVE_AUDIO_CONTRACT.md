@@ -329,6 +329,13 @@ Sync diagnostics, never throws, safe at any time.
 `index.js` returns `null` when the native method is absent. Typed as
 `EchoCancellationState` in `electron/audio/IAudioProvider.ts`.
 
+### `setAudioPriority(on: boolean)` → `void`
+Runs audio threads started from now on at a higher priority (SAYSO-737); running
+ones keep theirs. Windows: the capture threads (MMCSS "Pro Audio"). macOS: the
+echo cancellation worker. Default off. Throws `TypeError` unless `on` is a
+boolean. Optional: `index.js` returns `false` when it is absent. See
+[CALL_AUDIO_STATS.md](CALL_AUDIO_STATS.md).
+
 ---
 
 ## Buffer format contract
@@ -501,10 +508,19 @@ Only `aec_failed` is a failure (escalated); the rest are breadcrumbs.
 | `aec_backlog_dropped frames= total=` | the canceller fell over 2 s behind; those frames skipped cancellation and went out unprocessed (still 48 kHz mono float) |
 | `aec_queue_full packets= total=` | its queues filled (worker stalled for seconds); the capture thread delivered those packets directly |
 | `aec_delivery_returned_to_capture` | switched off: delivery handed back to the capture path |
-| `aec_stats …` (every 60 s) / `aec_stopped …` (session end) | mode, frames cancelled vs passed through, echo delay, echo reduction (dB), added latency, CPU per frame, drops |
+| `aec_stats …` (every 60 s) / `aec_stopped …` (session end) | mode, frames cancelled vs passed through, echo delay, echo reduction (dB), added latency (from when the packet arrived, so lost mic audio doesn't count as delay), CPU per frame, drops, `worker_stall_ms_max` |
 | `aec_failed reason=engine_create_failed` | the WebRTC engine would not start: mic passes through |
 | `aec_failed reason=process_error code=` | 100 frames in a row failed: engine dropped, mic passes through, retried on the next stream change |
 | `aec_failed reason=worker_start_failed code=` | the processing thread could not start: mic keeps its normal path |
+
+### Capture events (Windows)
+
+Sent with echo cancellation on or off. Breadcrumbs, never failures.
+
+| Event | Meaning |
+|---|---|
+| `capture_stats path=mic\|sys_audio open_ms= captured_ms= gaps= gap_ms= discontinuities= poll_gap_ms_max=` | one per capture stream, when it closes: what the thread received, and the longest it went without running ([CALL_AUDIO_STATS.md](CALL_AUDIO_STATS.md)) |
+| `audio_priority_unavailable path= code=` | Windows refused the raised priority; capture continues at normal priority |
 
 > Observability is a prerequisite for the device-change resilience bar above:
 > "survives a mid-call swap" is only *testable* if a failed recovery emits a
@@ -523,8 +539,8 @@ share `electron/audio/aecCallSummary.ts`, the Sentry handling in
 - **Per-call summary:** one `[Cue] Echo cancellation summary` log line when a call
   ends, and the Sentry scope for the whole call (context `echo_cancellation`, tags
   `aec_enabled` / `aec_active` / `aec_fallback` = `none`, `headphones`,
-  `no_reference` or `problem`). One Sentry event at the end only when echo
-  cancellation was on and hit a real problem.
+  `no_reference`, `fell_behind` or `problem`). One Sentry event at the end only when
+  echo cancellation was on and failed.
 - **Mic diagnostics:** tags `aec` and `aec_built`, extra `mic_aec`.
 
 | Event | Meaning on macOS |
@@ -536,7 +552,7 @@ share `electron/audio/aecCallSummary.ts`, the Sentry handling in
 | `aec_reference_missing reason=system_audio_not_started\|system_audio_stopped` / `aec_reference_present` | no system audio to cancel against: mic passes through. `not_started` is normal at call start |
 | `aec_bypassed reason=headphones` | `auto` mode on headphones: deliberate, not a problem |
 | `aec_queue_full path=mic\|system packets= total=` | worker stalled. `mic`: **those mic packets were lost** (Windows delivers them directly); `system`: no reference for them |
-| `aec_stats …` (every 60 s) / `aec_stopped …` (mic stop) | session totals: frames cancelled, delay, `reduction_db`, added latency, CPU, drops |
+| `aec_stats …` (every 60 s) / `aec_stopped …` (mic stop) | session totals: frames cancelled, delay, `reduction_db`, added latency, CPU, drops (packets and `*_dropped_ms`), `mic_filled_ms` (silence put in place of missing mic audio), `worker_stall_ms_max` |
 | `aec_failed reason=engine_create_failed` | the WebRTC engine would not start: mic passes through |
 | `aec_failed reason=process_error code=` | 100 frames in a row failed; mic passes through. Re-armed by the next good frame |
 

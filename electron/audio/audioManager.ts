@@ -1,10 +1,15 @@
+import * as os from 'os';
+
 import { app, ipcMain, powerMonitor } from 'electron';
 import * as Sentry from '@sentry/electron/main';
 
 import { isTransientNetworkError } from '../utils/transientErrors';
+import { IS_MAC } from '../utils/platform';
 import type { IAudioProvider, AudioFormat, SystemAudioBackend, SystemAudioPermissionState, EchoCancellationMode } from './IAudioProvider';
 import * as cacheStore from '../store/cacheManager';
-import { aecCallSummaryTags, createAecCallTracker, formatAecCallSummary } from './aecCallSummary';
+import { aecCallSummaryTags, createAecCallTracker, formatAecCallSummary, type AecCallSummary } from './aecCallSummary';
+import { shouldRaiseAudioPriority } from './audioPriority';
+import { cpuBusyPercent, createCallAudioTracker, lostMicAudio, sumCpuTimes, type CallAudioStats, type CpuTimes } from './callAudioStats';
 import { isBuildEchoCancellationOn, shouldRunEchoCancellation } from './echoCancellationSetting';
 import { collectMicDiagnostics, installMicDiagnosticsListeners, type MicStartOrigin } from './micDiagnostics';
 import { createMicStarter, MIC_START_MAX_ATTEMPTS, type MicStartAttemptsResult } from './micStartRetry';
@@ -140,15 +145,68 @@ function clearAecSentryScope(): void {
   Sentry.setContext('echo_cancellation', null);
 }
 
-/** End of call: one log line, and one Sentry event only when echo cancellation was on and fell
- *  back for a real problem (failure or dropped audio). Never throws. */
+/** How much of the call's audio we captured (SAYSO-737), echo cancellation on or off. Opened and
+ *  closed with aecCallSessionId. */
+const callAudio = createCallAudioTracker();
+let callAudioPriority = false;
+let callCpuAtStart: CpuTimes | null = null;
+/** Below this the call never really started: nothing worth saving. */
+const CALL_AUDIO_MIN_SECONDS = 5;
+/** Saves the numbers on the session, injected via registerCueIpc. */
+let saveCallAudioStats: CueIpcDeps['saveCallAudioStats'] = () => {};
+
+function chunkDurationMs(buffer: Buffer, format: AudioFormat): number {
+  const bytesPerSecond = format.sampleRate * format.channels * (format.bitDepth / 8);
+  return bytesPerSecond > 0 ? (buffer.length / bytesPerSecond) * 1000 : 0;
+}
+
+/** End of call: log the audio numbers, save them on the session, and warn Sentry when too much of
+ *  the mic was lost. Never throws. */
+function reportCallAudio(sessionId: string, echo: AecCallSummary | null): void {
+  if (!callAudio.hadMic()) return;
+  try {
+    const cpus = os.cpus();
+    const stats = callAudio.build({
+      platform: IS_MAC ? 'mac' : 'windows',
+      appVersion: app.getVersion(),
+      audioPriority: callAudioPriority,
+      echo: echo?.enabled ? echo : null,
+      device: {
+        cpu: cpus[0]?.model.trim().slice(0, 128) || null,
+        cores: cpus.length || null,
+        ramMb: Math.round(os.totalmem() / 1024 ** 2),
+        freeRamMb: Math.round(os.freemem() / 1024 ** 2),
+        cpuBusyPct: cpuBusyPercent(callCpuAtStart, sumCpuTimes(cpus)),
+      },
+    });
+    if (stats.duration_s < CALL_AUDIO_MIN_SECONDS) return;
+    console.log(`[Cue] Call audio stats — session=${sessionId} ${JSON.stringify(stats)}`);
+    if (lostMicAudio(stats)) {
+      Sentry.captureMessage('[Cue] Mic audio was lost during the call', {
+        level: 'warning',
+        tags: { aec_enabled: String(echo?.enabled ?? false), audio_priority: String(stats.audio_priority) },
+        // One level deep each: Sentry cuts off nested objects (normalizeDepth 3).
+        contexts: { call_audio: { ...stats, mic: undefined, device: undefined }, call_audio_mic: stats.mic, call_audio_device: stats.device },
+        extra: { sessionId },
+      });
+    }
+    saveCallAudioStats(sessionId, stats);
+  } catch (error) {
+    console.error('[Cue] Failed to report the call audio stats:', error);
+  }
+}
+
+/** End of call: the audio numbers, one echo cancellation log line, and one Sentry event only when
+ *  echo cancellation was on and failed. Never throws. */
 function finishAecCall(): void {
   if (aecCallSummaryTimer) {
     clearTimeout(aecCallSummaryTimer);
     aecCallSummaryTimer = null;
   }
+  callAudio.stop(Date.now());  // app quit mid-call: nothing stopped it before
   try {
     const summary = aecCall.summary();
+    if (aecCallSessionId) reportCallAudio(aecCallSessionId, summary);
     if (summary) {
       console.log(`[Cue] Echo cancellation summary — session=${aecCallSessionId ?? 'unknown'} ${formatAecCallSummary(summary)}`);
       if (summary.enabled && summary.hadProblem) {
@@ -179,6 +237,7 @@ export function finishEchoCancellationCallNow(): void {
 /** Every path that ends a call: stop, failed start, cleanup. No-op when no call is open. */
 function scheduleAecCallSummary(): void {
   if (!aecCallSessionId) return;
+  callAudio.stop(Date.now());
   if (aecCallSummaryTimer) clearTimeout(aecCallSummaryTimer);
   aecCallSummaryTimer = setTimeout(finishAecCall, AEC_CALL_SUMMARY_DELAY_MS);
 }
@@ -193,6 +252,12 @@ function startAecCall(sessionId: string): void {
   }
   aecCall.reset(enabledNow);
   aecCallSessionId = sessionId;
+  callAudio.reset();
+  callCpuAtStart = sumCpuTimes(os.cpus());
+  // Before the mic starts: audio threads read it as they start.
+  callAudioPriority = shouldRaiseAudioPriority(process.env.AUDIO_PRIORITY_ON, sessionId);
+  const prioritySupported = provider?.setAudioPriority?.(callAudioPriority) ?? false;
+  callAudioPriority &&= prioritySupported;
   clearAecSentryScope();
   updateAecSentryScope();
 }
@@ -237,6 +302,8 @@ export interface CueIpcDeps {
   }>;
   createSplashWindow: () => void;
   sendToOnboardingWindow: (channel: string) => void;
+  /** Fire and forget: must never throw or hold up the next call. */
+  saveCallAudioStats: (sessionId: string, stats: CallAudioStats) => void;
 }
 
 // ─── Provider lifecycle ───────────────────────────────────────────────────────
@@ -253,6 +320,7 @@ export function initAudioProvider(): void {
     if (provider && typeof provider.setLifecycleEventCallback === 'function') {
       provider.setLifecycleEventCallback((event: string) => {
         console.warn(`[NativeAudio] lifecycle: ${event}`);
+        callAudio.onEvent(event);
 
         if (event.startsWith('aec_')) {
           aecCall.onEvent(event);
@@ -729,14 +797,18 @@ function resetCueMicStallEpisode(): void {
 
 function installCueMicStallPowerListeners(): void {
   const pause = (why: string) => () => {
-    if (why === 'suspend') systemAsleep = true;
-    else screenLocked = true;
+    if (why === 'suspend') {
+      systemAsleep = true;
+      callAudio.sleep(Date.now());
+    } else screenLocked = true;
     cueMicStallInput.baseline();
     if (cueMicStallTimer) console.warn(`[Cue] Mic stall watchdog paused (${why})`);
   };
   const unpause = (why: string) => () => {
-    if (why === 'resume') systemAsleep = false;
-    else screenLocked = false;
+    if (why === 'resume') {
+      systemAsleep = false;
+      callAudio.wake(Date.now());
+    } else screenLocked = false;
     rebaselineCueMicStall(why, why === 'resume');
   };
   powerMonitor.on('suspend', pause('suspend'));
@@ -767,6 +839,7 @@ function isCueMicStallPaused(): boolean {
     const wasAsleep = systemAsleep;
     systemAsleep = false;
     screenLocked = false;
+    callAudio.wake(Date.now());
     rebaselineCueMicStall('user_active', wasAsleep);
     return true; // the grace period starts now
   }
@@ -1043,6 +1116,7 @@ export async function stopCue(): Promise<{ success: boolean; error?: string; ded
 
   const stopWork = (async (): Promise<{ success: boolean; error?: string }> => {
     const stopAtMs = Date.now();
+    callAudio.stop(stopAtMs);
     const statsAtStop = { ...cueCaptureStats };
     const silenceAtStop = { ...cueMicSilence };
     const sessionIdAtStop: string | null = cueAudioStreamer?.sessionId ?? null;
@@ -1084,6 +1158,7 @@ export async function stopCue(): Promise<{ success: boolean; error?: string; ded
 export function registerCueIpc(deps: CueIpcDeps): void {
   const { checkOSPermissionsGranted, createSplashWindow, sendToOnboardingWindow } = deps;
   notifyOnboarding = sendToOnboardingWindow;
+  saveCallAudioStats = deps.saveCallAudioStats;
 
   // Start Cue (handles 2 audio websockets: user + prospect)
   ipcMain.handle('start-cue', async (event: Electron.IpcMainInvokeEvent, { sessionId, token }: { sessionId: string, token: string }) => {
@@ -1249,6 +1324,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
           cueCaptureStats.userBytes += buffer?.length ?? 0;
           cueCaptureStats.userLastChunkAtMs = Date.now();
           trackCueUserLevel(sessionId, buffer, format as AudioFormat);
+          callAudio.onMicChunk(chunkDurationMs(buffer, format as AudioFormat), Date.now());
           cueAudioStreamer.addUserAudio(buffer, format);
         }
       };
@@ -1256,6 +1332,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       // Happy path (first attempt works) adds no delay.
       const micStart = await startCueUserMic(sessionId, cueUserStreamingCallback, 'user', MIC_START_MAX_ATTEMPTS);
       if (!micStart.ok) throw cueMicStartError(micStart);
+      callAudio.micOpened(Date.now());
       await ensureCueUserMicDeliversJsChunks(sessionId, cueUserStreamingCallback);
 
       if (!provider) {
@@ -1276,6 +1353,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
               console.log(`[Cue] First prospect buffer: ${format?.sampleRate}Hz/${format?.channels}ch/${format?.bitDepth}bit`, { sessionId });
             }
             trackCueProspectLevel(buffer, format);
+            callAudio.onSystemChunk(chunkDurationMs(buffer, format));
             cueAudioStreamer.addProspectAudio(buffer, format);
           }
         }
