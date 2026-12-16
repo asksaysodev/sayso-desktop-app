@@ -11,9 +11,11 @@ import { aecCallSummaryTags, createAecCallTracker, formatAecCallSummary, type Ae
 import { shouldRaiseAudioPriority } from './audioPriority';
 import { cpuBusyPercent, createCallAudioTracker, lostMicAudio, sumCpuTimes, type CallAudioStats, type CpuTimes } from './callAudioStats';
 import { isBuildEchoCancellationOn, shouldRunEchoCancellation } from './echoCancellationSetting';
+import { createCueStartTimer, cueStartErrorCode, cueStartNumbers, formatCueStart, isCueStartCancelled, type CueStartSummary, type CueStartTimer } from './cueStartTimer';
 import { collectMicDiagnostics, installMicDiagnosticsListeners, type MicStartOrigin } from './micDiagnostics';
 import { createMicStarter, MIC_START_MAX_ATTEMPTS, type MicStartAttemptsResult } from './micStartRetry';
 import { createNewInputDetector } from './micStallIdle';
+import type { CueStartFailedReport, CueStartRequestTiming } from '../shared/cueStartTiming';
 
 // recorder + audioStreamer are CommonJS modules. Require them LAZILY (not at
 // module top): recorder.ts eagerly pulls in the native audio chain
@@ -1015,7 +1017,8 @@ async function waitForCueUserChunks(sessionId: string, maxMs: number): Promise<b
 /** If Node never receives mic buffers after native start, stop/start mic once (belt-and-suspenders). */
 async function ensureCueUserMicDeliversJsChunks(
   sessionId: string,
-  streamingCallback: (buffer: Buffer, format: unknown) => void
+  streamingCallback: (buffer: Buffer, format: unknown) => void,
+  startTimer: CueStartTimer,
 ): Promise<void> {
   if (await waitForCueUserChunks(sessionId, CUE_MIC_JS_WARMUP_MS)) return;
   if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
@@ -1026,6 +1029,7 @@ async function ensureCueUserMicDeliversJsChunks(
   if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
   // One attempt, but through the shared starter so it keeps the 1s gap after the start just made.
   const result = await startCueUserMic(sessionId, streamingCallback, 'delivery_check', 1);
+  startTimer.micAttempted(result.attempts);
   if (!result.ok) throw cueMicStartError(result);
   await waitForCueUserChunks(sessionId, CUE_MIC_JS_RESTART_WAIT_MS);
 }
@@ -1154,6 +1158,37 @@ export async function stopCue(): Promise<{ success: boolean; error?: string; ded
   return stopWork;
 }
 
+/**
+ * One line per start, whatever its result (SAYSO-789). Sentry gets an event only for a start that
+ * worked but was slow: a failed one is already reported as an error, and the breadcrumb puts these
+ * numbers on that event.
+ */
+function reportCueStart(summary: CueStartSummary, sessionId: string | null): void {
+  try {
+    console.log(`[Cue] Start timing — session=${sessionId ?? 'none'} ${formatCueStart(summary)}`);
+    const numbers = cueStartNumbers(summary);
+    Sentry.addBreadcrumb({
+      category: 'cue',
+      message: `start ${summary.result}${summary.stoppedAt ? ` at ${summary.stoppedAt}` : ''}`,
+      data: { ...numbers, kind: summary.kind, error: summary.error },
+    });
+    if (summary.slow.length === 0) return;
+    Sentry.captureMessage('[Cue] Slow start', {
+      level: 'warning',
+      tags: {
+        cue_start_kind: summary.kind,
+        cue_start_limit: summary.slow.join('+'),
+        cue_start_slowest_step: summary.slowestStep,
+        mic_start_attempts: String(summary.micAttempts),
+      },
+      contexts: { cue_start: numbers },
+      extra: { sessionId },
+    });
+  } catch (error) {
+    console.error('[Cue] Failed to report the start timing:', error);
+  }
+}
+
 /** Register the start-cue / stop-cue IPC handlers. Call once during app init. */
 export function registerCueIpc(deps: CueIpcDeps): void {
   const { checkOSPermissionsGranted, createSplashWindow, sendToOnboardingWindow } = deps;
@@ -1161,13 +1196,14 @@ export function registerCueIpc(deps: CueIpcDeps): void {
   saveCallAudioStats = deps.saveCallAudioStats;
 
   // Start Cue (handles 2 audio websockets: user + prospect)
-  ipcMain.handle('start-cue', async (event: Electron.IpcMainInvokeEvent, { sessionId, token }: { sessionId: string, token: string }) => {
+  ipcMain.handle('start-cue', async (event: Electron.IpcMainInvokeEvent, { sessionId, token, timing }: { sessionId: string, token: string, timing?: CueStartRequestTiming }) => {
     if (cueStartInFlight) {
       console.warn('[Cue] start-cue invoked while a start is already in flight — deduping onto it');
       const result = await cueStartInFlight;
       return { ...result, deduped: true };
     }
     const startWork = (async (): Promise<{ success: boolean; error?: string; sessionId?: string; mic?: boolean; screen?: boolean; audio?: SystemAudioPermissionState | null }> => {
+    const startTimer = createCueStartTimer(timing);
     try {
       if (!token) {
         throw new Error('Token is required');
@@ -1189,6 +1225,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
         console.warn('[Cue] OS permissions not granted — mic:', permsCheck.mic, 'screen:', permsCheck.screen);
         // Surface the splash window; PostAuthRedirect sees permissions are incomplete and routes to /permissions.
         createSplashWindow();
+        reportCueStart(startTimer.finish('failed', 'permissions_denied'), sessionId);
         return {
           success: false,
           error: 'permissions_denied',
@@ -1246,6 +1283,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       cueAudioStreamer = new AudioStreamer({
         sessionId: sessionId, // Use provided sessionId from backend
         onUserConnected: () => {
+          startTimer.connected('user');
           try {
             if (!event.sender.isDestroyed()) {
               event.sender.send('cue-status', { user: 'connected' });
@@ -1255,6 +1293,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
           }
         },
         onProspectConnected: () => {
+          startTimer.connected('prospect');
           try {
             if (!event.sender.isDestroyed()) {
               event.sender.send('cue-status', { prospect: 'connected' });
@@ -1310,7 +1349,9 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       });
 
       // Start audio streaming (2 websockets)
+      startTimer.begin('connect');
       await cueAudioStreamer.start(token);
+      startTimer.begin('mic');
 
       // Set up audio capture callbacks (streaming only - no file saving)
       const cueUserStreamingCallback = (buffer: Buffer, format: unknown) => {
@@ -1331,9 +1372,11 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       // SAYSO-383: retry a cold-start failure instead of surfacing it on the first native refusal.
       // Happy path (first attempt works) adds no delay.
       const micStart = await startCueUserMic(sessionId, cueUserStreamingCallback, 'user', MIC_START_MAX_ATTEMPTS);
+      startTimer.micAttempted(micStart.attempts);
       if (!micStart.ok) throw cueMicStartError(micStart);
       callAudio.micOpened(Date.now());
-      await ensureCueUserMicDeliversJsChunks(sessionId, cueUserStreamingCallback);
+      await ensureCueUserMicDeliversJsChunks(sessionId, cueUserStreamingCallback, startTimer);
+      startTimer.begin('system_audio');
 
       if (!provider) {
         throw new Error('Native audio module not loaded. Please wait for app initialization.');
@@ -1359,6 +1402,10 @@ export function registerCueIpc(deps: CueIpcDeps): void {
         }
       });
 
+      // A Stop during the last steps doesn't throw, it just leaves no streamer.
+      const stillCurrent = cueAudioStreamer?.sessionId === sessionId;
+      reportCueStart(startTimer.finish(stillCurrent ? 'ok' : 'cancelled'), sessionId);
+
       scheduleCueLowAudioCheck(sessionId);
       startCueMicStallWatchdog(sessionId, cueUserStreamingCallback);
 
@@ -1373,6 +1420,9 @@ export function registerCueIpc(deps: CueIpcDeps): void {
       };
     } catch (error: any) {
       console.error('[MAIN] Error starting Cue:', error);
+      // Before the capture below, so its event carries the timing breadcrumb.
+      const cancelled = isCueStartCancelled(error);
+      reportCueStart(startTimer.finish(cancelled ? 'cancelled' : 'failed', cancelled ? null : cueStartErrorCode(error)), sessionId ?? null);
       if (!error?.__cueStreamingReported && !isTransientNetworkError(error)) {
         Sentry.captureException(error);
       }
@@ -1392,6 +1442,11 @@ export function registerCueIpc(deps: CueIpcDeps): void {
     })();
     cueStartInFlight = startWork;
     return startWork;
+  });
+
+  // A start that failed in the coach window, before start-cue: no session, or no token (SAYSO-789).
+  ipcMain.on('cue-start-failed', (_event, { timing, sessionId, error }: CueStartFailedReport) => {
+    reportCueStart(createCueStartTimer(timing).finish('failed', error), sessionId ?? null);
   });
 
   // Stop Cue (closes all websockets)

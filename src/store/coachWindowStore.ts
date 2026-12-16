@@ -4,6 +4,7 @@ import { isAxiosError } from 'axios';
 import { cue_startStreaming, cue_stopStreaming } from '../coachWindow/services/cueService';
 import { cue_removeExpired, cue_removeTooOld, cue_sortByPriority } from '../coachWindow/helpers/cueQueueHelpers';
 import { CUE_STOP_MESSAGE, cueBillingRefusal, cueStartErrorMessage, isSubscriptionRefusal } from '../coachWindow/helpers/cueErrorMessage';
+import { startCueClock, type CueStartClock } from '../coachWindow/helpers/cueStartClock';
 import { cueUnauthorizedError } from '../coachWindow/helpers/cueSignedOut';
 import apiClient from '../config/axios';
 import { getAccountProfile } from '@/utils/getAccountProfile';
@@ -212,6 +213,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
 
     cue_handleStartCue: async () => {
         set({ isCoachLoading: true, isCoachStarting: true, error: null });
+        let clock: CueStartClock | null = null;
 
         try {
             const currentLeadType = get().cue.leadType;
@@ -226,14 +228,16 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
                 throw new Error('Scenario must be either "buyer" or "seller"');
             }
 
+            clock = startCueClock('start');
             const sessionData = await get().cue_createNewSession(currentLeadType, { launchSource: await getCoachOpener() });
 
             if (!sessionData || !sessionData.sessionId) {
                 throw new Error('Failed to create new cue session');
             }
+            clock.sessionCreated(sessionData.sessionId);
 
             try {
-                await cue_startStreaming(sessionData.sessionId);
+                await cue_startStreaming(sessionData.sessionId, clock);
             } catch (streamError) {
                 // Streaming never started: close the just-created server session so every failed
                 // start doesn't strand an orphaned coach_session row (SAYSO-355). Best-effort —
@@ -256,6 +260,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
             });
         } catch (err) {
             console.error('Error starting cue:', err);
+            clock?.failed(err);
             if (!get().error) {
                 const message = cueStartErrorMessage(err);
                 if (message) set({ error: { message } });
@@ -361,6 +366,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
         // start of its own attempt, not just on success. enabledFeatures stays as it is: the
         // toolbar keeps its controls through a reset, disabled meanwhile (SAYSO-566).
         set({ error: null, cue: { ...get().cue, isResettingCueSession: true, isInsightsLayoutOpen: false } });
+        let clock: CueStartClock | null = null;
 
         try {
             const currentLeadType = get().cue.leadType;
@@ -384,6 +390,9 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
                 }
             })
 
+            // From here, not from the press: stopping the old session isn't part of the new start.
+            clock = startCueClock('reset');
+
             // With nothing to replace (e.g. a reset retried after a failed one), it's a plain
             // start from this window, so it keeps the window's opener.
             const newSessionData = await get().cue_createNewSession(currentLeadType, sessionId
@@ -394,7 +403,9 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
                 throw new Error('Failed to create new cue session');
             }
 
-            await cue_startStreaming(newSessionData.sessionId);
+            clock.sessionCreated(newSessionData.sessionId);
+
+            await cue_startStreaming(newSessionData.sessionId, clock);
 
             set({
                 sessionData: newSessionData,
@@ -406,6 +417,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
             });
         } catch (error) {
             console.error('Error resetting cue session:', error);
+            clock?.failed(error);
             set({ isCoachActive: false });
             throw error;
         } finally {

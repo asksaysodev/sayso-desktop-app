@@ -27,6 +27,7 @@ export interface CueInsight {
 export interface CueParams {
   sessionId: string;
   token: string;
+  timing?: import('./shared/cueStartTiming').CueStartRequestTiming;
 }
 
 export interface UploadAudioChunkMetadata {
