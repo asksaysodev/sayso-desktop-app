@@ -180,6 +180,7 @@ void AecPipeline::Start() {
   }
   haveOrigin_ = false;
   captureSkew_ = 0;
+  referenceBias_ = 0;
   engine_.reset();
   engineUnavailable_ = false;
   engineFailed_ = false;
@@ -196,6 +197,7 @@ void AecPipeline::Start() {
   processSumUs_ = processMaxUs_ = 0;
   periodLevels_ = Levels();
   sessionLevels_ = Levels();
+  watchdog_.Reset();
   lastStatsHost_ = now_();
 
   // Opened before the worker exists: from then on only the worker touches it.
@@ -336,6 +338,9 @@ void AecPipeline::EndStream(AecPath path, uint64_t streamId) {
 // ── Worker ────────────────────────────────────────────────────────────────
 
 void AecPipeline::WorkerMain() {
+  if (workerHook_) {
+    emit_("aec_worker_priority " + workerHook_());
+  }
   uint64_t lastPass = awakeNow_();
   for (;;) {
     {
@@ -447,6 +452,8 @@ void AecPipeline::BeginTrack(Track& track, const PacketMeta& meta) {
   track.resampler = std::make_unique<Resampler>(meta.sampleRate, kProcessRate, &track == &renderTrack_);
   emit_(Fmt("aec_stream_started path=%s stream=%llu rate=%.0f", name, static_cast<unsigned long long>(meta.streamId),
             meta.sampleRate));
+  watchdog_.ForgetEchoPosition();  // a new device: its echo can sit anywhere
+  referenceBias_ = 0;              // and the old correction no longer applies
   RequestReset(std::string(name) + "_stream_changed");
 }
 
@@ -551,7 +558,9 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
     // it lines up with the mic as heard rather than with raw QPC.
     double measured = static_cast<double>(TimelineIndex(placeAt)) - firstOutput;
     if (!isCapture) {
-      measured -= captureSkew_;
+      // Plus any correction the watchdog measured (where the echo really is),
+      // so the timing logic below keeps it instead of undoing it.
+      measured += static_cast<double>(referenceBias_) - captureSkew_;
     }
     if (!track.placed) {
       track.offset = static_cast<int64_t>(std::llround(measured));
@@ -576,6 +585,20 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
         // Not a break: place them where they belong; the gap becomes silence
         // and the engine keeps what it has learned.
         track.offset += static_cast<int64_t>(std::llround(deviation));
+      } else if (isCapture && deviation > gapThreshold && !broke) {
+        // The mic lost audio (a device overrun, typically while the system is
+        // busy): its packets now arrive stamped later than their count says.
+        // The mic itself is never shifted, so the reference has to move with
+        // it, at once. Worked off through the smoothed error instead, this
+        // took seconds per 20 ms, and the echo sat misaligned (or ahead of its
+        // reference, where it cannot be cancelled) for the rest of the call.
+        const int64_t step = static_cast<int64_t>(std::llround(deviation));
+        track.errEma += static_cast<double>(step);
+        captureSkew_ = track.errEma;
+        ShiftReference(-step);
+        track.resyncs++;
+        emit_(Fmt("aec_resynced path=%s reason=mic_gap shift_ms=%.1f", track.name,
+                  static_cast<double>(step) * 1000.0 / kProcessRate));
       } else if (broke) {
         // Far off its own trend: the stream broke (lost audio, device
         // hiccup). Re-place it, and start the engine over.
@@ -626,6 +649,17 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
       captureArrivals_.pop_back();
     }
     captureArrivals_.emplace_back(end, meta.arrivalHost);
+  }
+}
+
+// Moves the reference on the mic's timeline by `samples` (negative = earlier),
+// including what already waits in its FIFO, with its timing error unchanged.
+// For a change in where the mic itself is placed, or a measured misalignment.
+void AecPipeline::ShiftReference(int64_t samples) {
+  Track& ref = renderTrack_;
+  ref.offset += samples;
+  if (ref.fifoStarted) {
+    ref.fifoStart += samples;
   }
 }
 
@@ -683,6 +717,7 @@ void AecPipeline::ApplyPendingReset() {
     std::string failReason;
     engine_ = CreateAecEngine(kProcessRate, &failReason);
     if (engine_) {
+      watchdog_.OnEngineStarted();
       emit_(Fmt("aec_engine_ready engine=%s reason=%s", engine_->Name(), pendingReset_.c_str()));
     } else {
       engineUnavailable_ = true;
@@ -717,7 +752,13 @@ void AecPipeline::ProcessFrames() {
       const int64_t refEnd = ref.fifoStarted ? ref.fifoStart + static_cast<int64_t>(ref.fifo.size()) : INT64_MIN;
       const bool referenceFlowing = now < renderLastArrival_ + kReferenceIdleTicks;
       if (refEnd < frameEnd && referenceFlowing) {
-        if (now < frameEndHost + kReferenceWaitTicks) {
+        // A reference moved earlier by the watchdog (the echo was found ahead
+        // of it) comes from that much later system audio: wait that much more.
+        const uint64_t biasWait =
+            referenceBias_ < 0
+                ? static_cast<uint64_t>(static_cast<double>(-referenceBias_) * kHostTicksPerSecond / kProcessRate)
+                : 0;
+        if (now < frameEndHost + kReferenceWaitTicks + biasWait) {
           return;
         }
         referenceLateFrames_++;  // gave up waiting while audio was playing
@@ -831,6 +872,23 @@ void AecPipeline::ProcessFrames() {
     // prospect pauses and the reference goes idle. Switched off: the original
     // bytes, exactly as captured.
     DeliverFrame(out, out == cleanFrame_.data(), enabled_.load(std::memory_order_acquire), frameStart);
+    // Watch the result. An engine that lost the echo with no stream or device
+    // change (a timing step that put the reference after its echo, a filter
+    // stuck after a stall) would otherwise stay that way for the whole call.
+    if (engine_ && ref.active) {
+      const EchoWatchdog::Decision w =
+          watchdog_.OnFrame(renderFrame_.data(), captureFrame_.data(), out, kFrameSamples, out == cleanFrame_.data());
+      for (const std::string& e : w.events) {
+        emit_(e);
+      }
+      if (w.kind == EchoWatchdog::Decision::kRealign) {
+        referenceBias_ += w.shiftSamples;
+        ShiftReference(w.shiftSamples);
+        RequestReset("echo_realigned");
+      } else if (w.kind == EchoWatchdog::Decision::kRestart) {
+        RequestReset("echo_degraded");
+      }
+    }
     if (engine_ && aecFrames_ % 100 == 1) {
       EngineStats es;
       if (engine_->GetStats(&es)) delayState_.store(es.delayMs, std::memory_order_release);
@@ -1026,7 +1084,14 @@ void AecPipeline::EmitStats(const char* kind) {
       static_cast<unsigned long long>(processMaxUs_), enabled_.load() ? 1 : 0, activeState_.load() ? 1 : 0,
       static_cast<unsigned long long>(routeFallbacks_.load()),
       static_cast<unsigned long long>(uncoveredSamples_ * 1000 / kProcessRate),
-      static_cast<double>(workerStallMaxTicks_) / 10000.0);
+      static_cast<double>(workerStallMaxTicks_) / 10000.0) +
+      // The watchdog (aec_degraded / aec_recovered): echo lost mid-call and
+      // what was done about it, for this session.
+      Fmt(" echo_degraded=%llu echo_realigned=%llu echo_restarts=%llu echo_recovered=%llu",
+          static_cast<unsigned long long>(watchdog_.detections()),
+          static_cast<unsigned long long>(watchdog_.realignments()),
+          static_cast<unsigned long long>(watchdog_.restarts()),
+          static_cast<unsigned long long>(watchdog_.recoveries()));
   periodLevels_ = Levels();
 
   emit_(Fmt("%s mode=%s capture_frames=%llu aec_frames=%llu passthrough_frames=%llu ref_missing_ms=%llu "

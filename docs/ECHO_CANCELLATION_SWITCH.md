@@ -129,6 +129,24 @@ A mid-call failure stays silent for the rep: the mic keeps working, and there
 is nothing for them to do. It is logged, and reported as below. The code is in
 `electron/audio/audioManager.ts` and `electron/audio/aecCallSummary.ts`.
 
+**Losing the echo mid-call (Windows).** The canceller can stop removing echo
+without any device change: for example when a busy system makes the mic drop
+audio, or a timing step leaves the reference after its echo. Two things
+recover it on their own:
+
+- Lost mic audio (`aec_resynced path=mic reason=mic_gap`) moves the reference
+  with the mic at once, so the echo stays aligned.
+- A watchdog checks echo removal every second while the far end talks. If it
+  stays under 6 dB for 2 s, and the cleaned mic still carries the far end's
+  echo, it measures where the echo really is and re-aligns the reference, or
+  restarts the canceller (`aec_degraded … action=realign|restart`), then
+  reports `aec_recovered` once removal is back over 10 dB. The rep talking over
+  the far end, or a headset, does not trigger it.
+
+The counts are in every `aec_stats` / `aec_stopped` line (`echo_degraded`,
+`echo_realigned`, `echo_restarts`, `echo_recovered`), and a call with an
+`aec_degraded` counts as a problem in the per-call summary below.
+
 **Sentry warnings, deduplicated.** A failure is emitted as
 `aec_failed reason=…` and sent to Sentry as a warning
 (`[native-audio] aec_failed …`), at most **once per failure type per call**
@@ -158,8 +176,8 @@ event during the call** carries it: context `echo_cancellation` and tags
 `aec_enabled`, `aec_active`, `aec_fallback` (`none`, `no_reference`,
 `fell_behind` or `problem`). This sends nothing by itself. One Sentry event,
 `[Cue] Echo cancellation fell back during the call` (warning), is sent at the
-end of a call **only** when echo cancellation was on and failed, or the build
-lacks the library. Falling behind (`aec_backlog_dropped`, `aec_queue_full`) is
+end of a call **only** when echo cancellation was on and failed, lost the echo
+mid-call (`aec_degraded`), or the build lacks the library. Falling behind (`aec_backlog_dropped`, `aec_queue_full`) is
 counted in the summary but sends nothing by itself. Lost mic audio has its own
 warning, with echo cancellation on or off: [CALL_AUDIO_STATS.md](CALL_AUDIO_STATS.md).
 

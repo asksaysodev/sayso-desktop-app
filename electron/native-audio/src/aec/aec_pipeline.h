@@ -40,6 +40,7 @@
 
 #include "aec_engine.h"
 #include "audio_format.h"
+#include "echo_watchdog.h"
 #ifdef SAYSO_AEC_DIAG_RECORDING
 #include "diagnostic_recorder.h"
 #endif
@@ -88,6 +89,10 @@ class AecPipeline {
   void Stop();   // joins the worker; no-op if stopped
   void SetCleanSink(CleanSink sink);  // only while stopped
   void SetDeliverySink(DeliverFn deliver);  // only while stopped
+  // Runs first on the worker thread, to give it the platform's audio priority.
+  // Returns a short description for the aec_worker_priority event.
+  using ThreadHook = std::string (*)();
+  void SetWorkerThreadHook(ThreadHook hook) { workerHook_ = hook; }  // only while stopped
 
   // The echo-cancellation switch, live: takes effect from the next mic packet
   // when switched on; when switched off, mic delivery returns to the capture
@@ -190,6 +195,7 @@ class AecPipeline {
   void BeginTrack(Track& track, const PacketMeta& meta);
   void EndTrack(Track& track, const char* why);
   void WriteFifo(Track& track, int64_t index, const float* data, size_t n);
+  void ShiftReference(int64_t samples);
   int64_t TimelineIndex(uint64_t hostTime) const;
   void ProcessFrames();
   void ApplyPendingReset();
@@ -208,6 +214,7 @@ class AecPipeline {
   const HostClockFn awakeNow_;
   CleanSink sink_;
   DeliverFn deliver_;
+  ThreadHook workerHook_ = nullptr;
   // Mic delivery routing, shared with the capture thread, lock-free: the top
   // bit = packets go through the pipeline, the rest = packets handed to the
   // pipeline and not yet delivered. The capture thread only takes a packet
@@ -240,7 +247,12 @@ class AecPipeline {
   // How far the mic's timestamps run from its sample count (its clock error
   // plus timestamp bias), smoothed. Applied when placing the reference.
   double captureSkew_ = 0;
+  // A correction to where the reference is placed, in samples (+ = later):
+  // set when the watchdog measured the echo somewhere else than the
+  // timestamps say. Cleared when a stream changes.
+  int64_t referenceBias_ = 0;
   std::unique_ptr<AecEngine> engine_;
+  EchoWatchdog watchdog_;  // notices an engine that lost the echo mid-call
   bool engineUnavailable_ = false;  // creation failed; retried on the next reset
   bool engineFailed_ = false;       // too many processing errors; retried on the next reset
   std::string pendingReset_;

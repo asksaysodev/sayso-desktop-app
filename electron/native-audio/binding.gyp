@@ -55,6 +55,7 @@
             "src/aec/aec_engine.cc",
             "src/aec/aec_pipeline.cc",
             "src/aec/audio_format.cc",
+            "src/aec/echo_watchdog.cc",
             "src/aec/resampler.cc"
           ],
           "include_dirs": [ "third_party/sayso_webrtc_apm" ],

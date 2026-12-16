@@ -102,6 +102,7 @@
 // point mmdeviceapi.h is first processed.
 #include <initguid.h>
 #include <windows.h>
+#include <avrt.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
@@ -867,6 +868,20 @@ bool g_aecRequested = [] {
 // on, into the same queue and format contract as captured packets.
 void DeliverAecAudio(const uint8_t* bytes, size_t size, double sampleRate, int channels, int bitDepth, bool isFloat);
 
+// Echo-cancellation worker thread: the priority Windows gives audio work
+// (MMCSS "Pro Audio"). At normal priority it lost the CPU for 20-65 ms at a
+// time while the app was starting, holding up the mic and the reference.
+// Without MMCSS (service disabled), the highest normal thread priority.
+std::string RaiseAecWorkerPriority() {
+  DWORD taskIndex = 0;
+  if (AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex)) {
+    return "mmcss=pro_audio";
+  }
+  const DWORD error = GetLastError();
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  return "mmcss=unavailable error=" + std::to_string(error) + " fallback=highest";
+}
+
 // JS thread: alongside a successful mic start, or when the switch is turned
 // on mid-call. Runs when echo cancellation is switched on, or for
 // diagnostics (SAYSO_AEC_DIAG=1, where nothing is delivered from it).
@@ -878,6 +893,7 @@ void StartAecIfEnabled() {
   if (!aec) {
     aec = new sayso::aec::AecPipeline(EmitAecEvent, HostTimeNow, AwakeTimeNow);
     aec->SetDeliverySink(DeliverAecAudio);
+    aec->SetWorkerThreadHook(RaiseAecWorkerPriority);
     g_aec.store(aec, std::memory_order_release);
   }
   aec->SetEnabled(g_aecRequested);

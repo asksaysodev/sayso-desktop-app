@@ -499,16 +499,20 @@ Only `aec_failed` is a failure (escalated); the rest are breadcrumbs.
 | `aec_switched on\|off` | `setEchoCancellationEnabled` was called |
 | `aec_started rate=48000 frame_ms=10` | echo canceller started with the mic session |
 | `aec_stream_started path=mic\|system stream= rate=` / `aec_stream_ended … reason=` | a capture stream (re)started or ended: device change, format change, stop |
-| `aec_engine_ready engine= reason=` | canceller (re)started; `reason` says why (`mic_stream_changed`, `system_stream_changed`, `reference_lost`, `mic_timing_jump`, …) |
+| `aec_engine_ready engine= reason=` | canceller (re)started; `reason` says why (`mic_stream_changed`, `system_stream_changed`, `reference_lost`, `mic_timing_jump`, `echo_realigned`, `echo_degraded`, …) |
+| `aec_worker_priority mmcss=pro_audio` / `mmcss=unavailable error= fallback=highest` | the canceller's worker thread runs at Windows' audio priority (MMCSS "Pro Audio"), so a busy system (an app cold start) does not stall it |
 | `aec_engine_unavailable reason=not_built` | build without the WebRTC library (development only; release builds refuse to build without it): mic passes through |
 | `aec_reference_present` / `aec_reference_missing reason=system_audio_not_started\|system_audio_stopped` | system audio appeared or went away; without it the mic passes through |
 | `aec_resynced path= reason=jump\|slip` | a stream's timing broke or drifted too far and was re-aligned |
+| `aec_resynced path=mic reason=mic_gap shift_ms=` | the mic lost that much audio (a device overrun, typically while the system is busy); the reference was moved with it at once, so the echo stays aligned |
+| `aec_degraded reduction_db= echo_corr= residual_corr= echo_lag_ms= expected_lag_ms= action=realign shift_ms=\|restart` | **the watchdog**: echo removal stayed under 6 dB for 2 s while the far end talked, the mic clearly carried the far end's echo (`echo_corr`) and the cleaned mic still did (`residual_corr`). `echo_lag_ms` is where the echo was measured, `expected_lag_ms` where it sat while cancellation worked (`unknown` if never measured). `action=realign` moved the reference by `shift_ms` and restarted the canceller; `action=restart` only restarted it. Not raised for the rep talking over the far end, or on a headset. Repeated actions back off (5 s, doubling to 60 s) |
+| `aec_recovered reduction_db= after_s=` | after an `aec_degraded` action, echo removal is back over 10 dB; `after_s` from the action |
 | `aec_timestamps_untrusted path= offset_s=` | a device stamps buffers on a foreign clock (seen with Remote Desktop); placed by arrival time instead |
 | `aec_clock_jumped path= shift_s=` | a device's clock stopped and resumed (seen after laptop sleep); its timestamps are shifted back by that amount |
 | `aec_backlog_dropped frames= total=` | the canceller fell over 2 s behind; those frames skipped cancellation and went out unprocessed (still 48 kHz mono float) |
 | `aec_queue_full packets= total=` | its queues filled (worker stalled for seconds); the capture thread delivered those packets directly |
 | `aec_delivery_returned_to_capture` | switched off: delivery handed back to the capture path |
-| `aec_stats …` (every 60 s) / `aec_stopped …` (session end) | mode, frames cancelled vs passed through, echo delay, echo reduction (dB), added latency (from when the packet arrived, so lost mic audio doesn't count as delay), CPU per frame, drops, `worker_stall_ms_max` |
+| `aec_stats …` (every 60 s) / `aec_stopped …` (session end) | mode, frames cancelled vs passed through, echo delay, echo reduction (dB), added latency (from when the packet arrived, so lost mic audio doesn't count as delay), CPU per frame, drops, `worker_stall_ms_max`; and the watchdog's counts for the session: `echo_degraded=` `echo_realigned=` `echo_restarts=` `echo_recovered=` |
 | `aec_failed reason=engine_create_failed` | the WebRTC engine would not start: mic passes through |
 | `aec_failed reason=process_error code=` | 100 frames in a row failed: engine dropped, mic passes through, retried on the next stream change |
 | `aec_failed reason=worker_start_failed code=` | the processing thread could not start: mic keeps its normal path |

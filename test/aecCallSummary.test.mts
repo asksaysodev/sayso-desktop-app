@@ -129,3 +129,18 @@ test('headphones are a deliberate bypass, not a problem; a missing reference out
   assert.ok(later);
   assert.equal(aecCallSummaryTags(later).aec_fallback, 'no_reference');
 });
+
+test('echo lost mid-call (watchdog) is a problem for the call, counted per detection', () => {
+  const call = createAecCallTracker();
+  call.reset(true);
+  call.onEvent(
+    'aec_degraded reduction_db=3.8 echo_corr=1.00 residual_corr=0.75 echo_lag_ms=-20.0 expected_lag_ms=0.0 action=realign shift_ms=-20.0',
+  );
+  call.onEvent('aec_engine_ready engine=webrtc_aec3 reason=echo_realigned');
+  call.onEvent('aec_recovered reduction_db=14.3 after_s=4.0');
+  const s = call.summary();
+  assert.ok(s);
+  assert.equal(s.hadProblem, true);
+  assert.deepEqual(s.fallbacks, { aec_degraded: 1 });
+  assert.equal(aecCallSummaryTags(s).aec_fallback, 'problem');
+});
