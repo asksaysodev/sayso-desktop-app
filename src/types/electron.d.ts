@@ -18,6 +18,7 @@ export interface ElectronIpcRenderer {
 export interface CueParams {
   sessionId: string;
   token: string;
+  timing?: import('../../electron/shared/cueStartTiming').CueStartRequestTiming;
 }
 
 export interface CueStatusData {

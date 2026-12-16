@@ -1,6 +1,7 @@
 import { CueStartError } from '@/utils/errorReporting';
+import type { CueStartClock } from '../helpers/cueStartClock';
 
-export const cue_startStreaming = async (sessionId: string) => {
+export const cue_startStreaming = async (sessionId: string, clock: CueStartClock) => {
     try {
         if(!sessionId) {
             throw new Error('Session ID is required');
@@ -18,7 +19,8 @@ export const cue_startStreaming = async (sessionId: string) => {
 
         const result = await window.electron.cue.start({
             sessionId,
-            token
+            token,
+            timing: clock.handToMain(),
         });
 
         if(!result || !result.success) {
