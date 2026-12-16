@@ -311,6 +311,15 @@ export class AuthManager extends EventEmitter {
     };
   }
 
+  /**
+   * Whether a session exists at all, even one whose access token is missing or
+   * stale (offline boot, refresh retrying). Unlike getState().isAuthenticated,
+   * false here means the user really has to sign in again.
+   */
+  hasSession(): boolean {
+    return this.refreshToken !== null;
+  }
+
   isNetworkRetryPending(): boolean {
     return this.networkRetryTimer !== null;
   }

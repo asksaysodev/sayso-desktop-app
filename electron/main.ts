@@ -2695,8 +2695,18 @@ ipcMain.on('close-coach-window', () => {
 });
 // "Sign in" on the coach's signed-out banner (SAYSO-792). Opens (or focuses) the
 // login window and closes the coach, which is always on top and would cover it.
-// Cue never started, so there is no session to persist.
-ipcMain.on('coach:open-sign-in', () => {
+// Coach only, and only when main has no session: with a refresh token still held
+// the splash would bounce straight back out and the coach would just vanish.
+// Nothing to persist here: without a session there is no token to stop a Cue
+// session with, and the coach already tore its side down (handleSessionExpired).
+// A Cue session live at expiry is left to the server, as it was before this
+// button existed.
+ipcMain.on('coach:open-sign-in', (event) => {
+  if (event.sender !== global.coachWindow?.webContents) return;
+  if (authManager.hasSession()) {
+    console.warn('[MAIN] coach:open-sign-in ignored: a session is still held');
+    return;
+  }
   createSplashWindow({ reason: 'session-expired' });
   if (global.coachWindow && !global.coachWindow.isDestroyed()) {
     global.coachWindow.close();
