@@ -4,6 +4,7 @@ import { isAxiosError } from 'axios';
 import { cue_startStreaming, cue_stopStreaming } from '../coachWindow/services/cueService';
 import { cue_removeExpired, cue_removeTooOld, cue_sortByPriority } from '../coachWindow/helpers/cueQueueHelpers';
 import { CUE_STOP_MESSAGE, cueBillingRefusal, cueStartErrorMessage, isSubscriptionRefusal } from '../coachWindow/helpers/cueErrorMessage';
+import { cueUnauthorizedError } from '../coachWindow/helpers/cueSignedOut';
 import apiClient from '../config/axios';
 import { getAccountProfile } from '@/utils/getAccountProfile';
 import { getSystemTimeZone } from '@/utils/systemTimeZone';
@@ -197,8 +198,9 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
             const response = await apiClient.post('/cue/session/new', payload);
             return response.data;
         } catch (error: any) {
+            const unauthorized = cueUnauthorizedError(error);
             const account = isSubscriptionRefusal(error) ? await getAccountProfile() : null;
-            const refusal = cueBillingRefusal(error, account);
+            const refusal = unauthorized ?? cueBillingRefusal(error, account);
             set({
                 error: refusal ?? {
                     message: error.response?.data?.error ?? error.message ?? 'Failed to start session. Please try again.',

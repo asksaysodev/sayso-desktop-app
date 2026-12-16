@@ -94,6 +94,7 @@ not a target.
 | `open-external` | send | `shell.openExternal` — cross-platform. |
 | `open-coach-window` | send | Window creation is universal; the mic pre-flight gate is routed through the permissions provider (platform-dispatched). |
 | `close-coach-window` | send | |
+| `coach:open-sign-in` | send | |
 | `get-coach-window-state` | send | |
 | `get-coach-window-open-state` | invoke | |
 | `resize-coach-window` | send | |
