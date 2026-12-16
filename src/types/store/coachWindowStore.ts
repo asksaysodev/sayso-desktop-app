@@ -27,7 +27,7 @@ export interface CoachError {
     /** 'warning' is an expected state, not a failure. Default 'error'. */
     severity?: 'warning' | 'error';
     icon?: CoachErrorIcon;
-    action?: 'open-subscription';
+    action?: 'open-subscription' | 'sign-in';
 }
 
 export interface SessionData {

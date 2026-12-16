@@ -39,6 +39,7 @@ not a target.
 | Channel | Kind | Notes |
 |---|---|---|
 | `start-cue` | invoke | Starts prospect (system-audio) + user (mic) streaming. All native capture goes through the provider; Windows impl = the WASAPI native module. |
+| `cue-start-failed` | send | A start that failed before `start-cue` (creating the session, or no token), so main can log its timing like any other start (SAYSO-789). Starts that reach `start-cue` carry the same numbers in its `timing` field. |
 | `stop-cue` | invoke | Tears down both streams + native capture via the provider. |
 
 ### Permissions — **platform-dispatched** (`electron/permissions/permissionsManager.ts` → `IPermissionsProvider`)
@@ -94,6 +95,7 @@ not a target.
 | `open-external` | send | `shell.openExternal` — cross-platform. |
 | `open-coach-window` | send | Window creation is universal; the mic pre-flight gate is routed through the permissions provider (platform-dispatched). |
 | `close-coach-window` | send | |
+| `coach:open-sign-in` | send | |
 | `get-coach-window-state` | send | |
 | `get-coach-window-open-state` | invoke | |
 | `resize-coach-window` | send | |

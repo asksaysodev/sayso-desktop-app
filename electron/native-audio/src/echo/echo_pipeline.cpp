@@ -1,5 +1,6 @@
 #include "echo_pipeline.h"
 
+#include <pthread.h>
 #include <time.h>
 
 #include <algorithm>
@@ -177,6 +178,8 @@ struct EchoPipeline::Impl {
     Clock::time_point lastTrouble{}, lastStats{};
     Levels period, session;
     double latencySumMs = 0, latencyMaxMs = 0, processSumUs = 0, processMaxUs = 0;
+    int64_t micFilledSamples = 0;  // silence put in place of missing mic audio: delivered, but not captured
+    double workerStallMaxMs = 0;   // longest time between two worker passes
     std::deque<std::pair<int64_t, Clock::time_point>> arrivals;  // mic stream position -> when it arrived
   };
   Monitor mon;
@@ -187,6 +190,8 @@ struct EchoPipeline::Impl {
   std::atomic<int64_t> netSlipped{0};
   std::atomic<double> lastRefError{0};
   std::atomic<uint64_t> micDropped{0}, refDropped{0}, concurrentDropped{0}, stepsSnapped{0};
+  std::atomic<uint64_t> micDroppedUs{0}, refDroppedUs{0};  // the same drops, as audio time
+  std::atomic<bool> highPriority{false};
   std::atomic<bool> engineAvailable{false};
   std::atomic<bool> pubProcessing{false}, pubRefActive{false};
   std::atomic<Reason> pubReason{Reason::kDisabled};
@@ -196,8 +201,8 @@ struct EchoPipeline::Impl {
   double offsetMs = 0, erleDb = 0, apmDelayMs = 0, apmCpuPct = 0, driftPpm = 0;
 
   template <typename T>
-  void Push(ChunkRing& ring, std::atomic_flag& busy, std::atomic<uint64_t>& dropped, const T* data, size_t frames,
-            int channels, int rate, uint64_t ns) {
+  void Push(ChunkRing& ring, std::atomic_flag& busy, std::atomic<uint64_t>& dropped, std::atomic<uint64_t>& droppedUs,
+            const T* data, size_t frames, int channels, int rate, uint64_t ns) {
     if (!running.load(std::memory_order_acquire)) return;
     if (busy.test_and_set(std::memory_order_acquire)) {
       concurrentDropped.fetch_add(1, std::memory_order_relaxed);
@@ -207,6 +212,7 @@ struct EchoPipeline::Impl {
     busy.clear(std::memory_order_release);
     if (!ok) {
       dropped.fetch_add(1, std::memory_order_relaxed);
+      if (rate > 0) droppedUs.fetch_add(frames * 1000000ull / static_cast<uint64_t>(rate), std::memory_order_relaxed);
       return;
     }
     cv.notify_one();
@@ -242,6 +248,7 @@ struct EchoPipeline::Impl {
         const int64_t gap = std::llround(dev / kSampleNs);
         if (dev <= kFillMaxNs) {
           s.fifo.insert(s.fifo.end(), static_cast<size_t>(gap), 0.f);
+          if (isMic) mon.micFilledSamples += gap;
         } else {
           s.base = s.total() + gap;
           s.fifo.clear();
@@ -416,6 +423,10 @@ struct EchoPipeline::Impl {
     line += Fmt(" latency_ms_avg=%.1f latency_ms_max=%.1f ref_late_frames=%llu process_us_avg=%.0f process_us_max=%.0f enabled=%d",
                 mon.latencySumMs / n, mon.latencyMaxMs, U(refWaitTimeouts.load(std::memory_order_relaxed)), mon.processSumUs / n,
                 mon.processMaxUs, setting.load(std::memory_order_relaxed) != Setting::kOff ? 1 : 0);
+    line += Fmt(" mic_filled_ms=%.0f mic_dropped_ms=%llu system_dropped_ms=%llu worker_stall_ms_max=%.0f",
+                static_cast<double>(mon.micFilledSamples) * 1000.0 / kSampleRate(),
+                U(micDroppedUs.load(std::memory_order_relaxed) / 1000), U(refDroppedUs.load(std::memory_order_relaxed) / 1000),
+                mon.workerStallMaxMs);
     EmitMonitor(line);
   }
 
@@ -637,7 +648,14 @@ struct EchoPipeline::Impl {
   }
 
   void Run() {
+    // Same level as the system-audio IO queue that feeds the worker.
+    if (highPriority.load(std::memory_order_acquire)) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    // Not Clock: that one keeps counting while the Mac sleeps, and a sleep is not a stall.
+    uint64_t lastPass = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     while (running.load(std::memory_order_acquire)) {
+      const uint64_t pass = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      mon.workerStallMaxMs = std::max(mon.workerStallMaxMs, static_cast<double>(pass - lastPass) / 1e6);
+      lastPass = pass;
       if (micRing.size() == 0 && refRing.size() == 0) {
         std::unique_lock<std::mutex> lk(wakeMu);
         cv.wait_for(lk, kIdleWait);
@@ -695,6 +713,7 @@ bool EchoPipeline::Start() {
   d.netSlipped = 0;
   d.lastRefError = 0;
   d.micDropped = d.refDropped = d.concurrentDropped = d.stepsSnapped = 0;
+  d.micDroppedUs = d.refDroppedUs = 0;
   d.micRing.Clear();
   d.refRing.Clear();
   {
@@ -724,17 +743,19 @@ void EchoPipeline::Stop() {
 }
 
 void EchoPipeline::PushMic(const float* p, size_t frames, int channels, int rate, uint64_t ns) {
-  impl_->Push(impl_->micRing, impl_->micBusy, impl_->micDropped, p, frames, channels, rate, ns);
+  impl_->Push(impl_->micRing, impl_->micBusy, impl_->micDropped, impl_->micDroppedUs, p, frames, channels, rate, ns);
 }
 void EchoPipeline::PushMic(const int16_t* p, size_t frames, int channels, int rate, uint64_t ns) {
-  impl_->Push(impl_->micRing, impl_->micBusy, impl_->micDropped, p, frames, channels, rate, ns);
+  impl_->Push(impl_->micRing, impl_->micBusy, impl_->micDropped, impl_->micDroppedUs, p, frames, channels, rate, ns);
 }
 void EchoPipeline::PushReference(const float* p, size_t frames, int channels, int rate, uint64_t ns) {
-  impl_->Push(impl_->refRing, impl_->refBusy, impl_->refDropped, p, frames, channels, rate, ns);
+  impl_->Push(impl_->refRing, impl_->refBusy, impl_->refDropped, impl_->refDroppedUs, p, frames, channels, rate, ns);
 }
 void EchoPipeline::PushReference(const int16_t* p, size_t frames, int channels, int rate, uint64_t ns) {
-  impl_->Push(impl_->refRing, impl_->refBusy, impl_->refDropped, p, frames, channels, rate, ns);
+  impl_->Push(impl_->refRing, impl_->refBusy, impl_->refDropped, impl_->refDroppedUs, p, frames, channels, rate, ns);
 }
+
+void EchoPipeline::SetHighPriority(bool on) { impl_->highPriority.store(on, std::memory_order_release); }
 
 void EchoPipeline::SetSetting(Setting setting) { impl_->setting.store(setting); }
 void EchoPipeline::SetOutputKind(OutputKind kind) { impl_->output.store(kind); }

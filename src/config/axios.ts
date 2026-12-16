@@ -88,6 +88,11 @@ apiClient.interceptors.response.use(
 				'auth:force-refresh-token',
 			)) as ForceRefreshResult | undefined;
 
+			// What the refresh said, for callers that word their error by it
+			// (cueSignedOut.ts). Read back as `error.config._authRefresh`; a retried
+			// request's own 401 carries this same config, so it reads 'refreshed'.
+			originalRequest._authRefresh = result?.ok ? 'refreshed' : result?.kind;
+
 			if (!result || !result.ok) {
 				if (result?.kind === 'invalid_grant') {
 					// Session is permanently gone — let useSessionExpiry react

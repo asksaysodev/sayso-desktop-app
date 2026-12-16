@@ -29,6 +29,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <utility>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -76,7 +77,8 @@ class AecPipeline {
     int delayMs = -1;      // engine's echo delay estimate, -1 = unknown
   };
 
-  AecPipeline(EmitFn emit, HostClockFn now);
+  // `awakeNow` has the same unit but stops while the computer sleeps, so a sleep is not a worker stall.
+  AecPipeline(EmitFn emit, HostClockFn now, HostClockFn awakeNow);
   ~AecPipeline();
   AecPipeline(const AecPipeline&) = delete;
   AecPipeline& operator=(const AecPipeline&) = delete;
@@ -203,6 +205,7 @@ class AecPipeline {
 
   const EmitFn emit_;
   const HostClockFn now_;
+  const HostClockFn awakeNow_;
   CleanSink sink_;
   DeliverFn deliver_;
   // Mic delivery routing, shared with the capture thread, lock-free: the top
@@ -267,6 +270,11 @@ class AecPipeline {
   uint64_t latencySumTicks_ = 0;
   uint64_t latencyMaxTicks_ = 0;
   uint64_t latencyFrames_ = 0;
+  // Mic packets not yet processed: timeline index of each one's end -> when it
+  // arrived. Latency is measured from arrival, not from the sample count: lost
+  // mic audio leaves the count behind the clock and would read as delay.
+  std::deque<std::pair<int64_t, uint64_t>> captureArrivals_;
+  uint64_t workerStallMaxTicks_ = 0; // longest time between two worker passes
   uint64_t processSumUs_ = 0;        // time spent processing frames
   uint64_t processMaxUs_ = 0;
 

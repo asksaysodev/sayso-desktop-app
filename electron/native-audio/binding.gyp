@@ -66,6 +66,7 @@
             "libraries": [
               "ole32.lib",
               "mmdevapi.lib",
+              "avrt.lib",
               "ksuser.lib"
             ]
           },

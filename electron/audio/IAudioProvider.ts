@@ -216,6 +216,8 @@ export interface IAudioProvider {
   setEchoCancellation?(mode: EchoCancellationMode): EchoCancellationSetResult | null;
   // Windows (docs/ECHO_CANCELLATION_SWITCH.md): on or off. Returns whether the native module has it.
   setEchoCancellationEnabled?(on: boolean): boolean;
+  /** Applies to audio threads started afterwards. Returns whether the native module has it. */
+  setAudioPriority?(on: boolean): boolean;
   getEchoCancellationStatus?(): EchoCancellationStatus | null;
   /** Monitoring view of the above: cheap, sync, same shape on both platforms. */
   getEchoCancellationState?(): EchoCancellationState | null;

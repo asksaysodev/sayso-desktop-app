@@ -37,6 +37,7 @@ import type { UpdateState } from './shared/update';
 import { AuthManager } from './auth/AuthManager';
 import type { AuthState } from './auth/AuthManager';
 import * as audioManager from './audio/audioManager';
+import type { CallAudioStats } from './audio/callAudioStats';
 import * as permissions from './permissions/permissionsManager';
 import * as cacheStore from './store/cacheManager';
 import { callDetection, startMicActivityMonitor, stopMicActivityMonitor, isMicActivityMonitorRunning, type MicSession } from './callDetection/micActivityMonitor';
@@ -1687,6 +1688,25 @@ async function stopAndPersistCueSession(reason: string): Promise<void> {
     if (!isTransientNetworkError(err)) Sentry.captureException(err);
   }
 }
+
+/**
+ * Saves a finished call's audio numbers on its session (SAYSO-737). Best effort: a call that ends
+ * offline, by signing out or by quitting goes without, and so does a server without the endpoint
+ * yet. The server reports the ones it refuses, so a failure here is only logged.
+ */
+async function sendCallAudioStats(sessionId: string, stats: CallAudioStats): Promise<void> {
+  try {
+    const accessToken = global.networkState === 'reconnecting' ? null : await authManager.getAccessToken();
+    if (!accessToken) return;
+    await axios.put(`${backendBaseUrl()}/cue/session/${sessionId}/audio-stats`, stats, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeout: 5000,
+    });
+  } catch (err: any) {
+    console.warn(`[MAIN] Call audio stats not saved for session ${sessionId} —`, err?.message);
+  }
+}
+
 // Function to load environment variables
 function loadEnvironmentVariables() {
   const isDev = process.env.NODE_ENV !== 'production';
@@ -2173,6 +2193,7 @@ app.whenReady().then(async () => {
     checkOSPermissionsGranted: permissions.checkOSPermissionsGranted,
     createSplashWindow,
     sendToOnboardingWindow,
+    saveCallAudioStats: (sessionId, stats) => void sendCallAudioStats(sessionId, stats),
   });
   permissions.registerPermissionsIpc();
 
@@ -2688,6 +2709,26 @@ ipcMain.on('dev:show-call-prompt', () => {
   showTestCallPrompt();
 });
 ipcMain.on('close-coach-window', () => {
+  if (global.coachWindow && !global.coachWindow.isDestroyed()) {
+    global.coachWindow.close();
+  }
+  global.coachWindow = null;
+});
+// "Sign in" on the coach's signed-out banner (SAYSO-792). Opens (or focuses) the
+// login window and closes the coach, which is always on top and would cover it.
+// Coach only, and only when main has no session: with a refresh token still held
+// the splash would bounce straight back out and the coach would just vanish.
+// Nothing to persist here: without a session there is no token to stop a Cue
+// session with, and the coach already tore its side down (handleSessionExpired).
+// A Cue session live at expiry is left to the server, as it was before this
+// button existed.
+ipcMain.on('coach:open-sign-in', (event) => {
+  if (event.sender !== global.coachWindow?.webContents) return;
+  if (authManager.hasSession()) {
+    console.warn('[MAIN] coach:open-sign-in ignored: a session is still held');
+    return;
+  }
+  createSplashWindow({ reason: 'session-expired' });
   if (global.coachWindow && !global.coachWindow.isDestroyed()) {
     global.coachWindow.close();
   }
