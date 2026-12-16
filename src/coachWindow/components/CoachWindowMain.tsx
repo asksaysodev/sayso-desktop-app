@@ -16,6 +16,7 @@ import Pulse from './Pulse';
 import * as Sentry from "@sentry/electron/renderer";
 import { reportCoachError } from '@/utils/errorReporting';
 import { CUE_CONNECTIVITY_MESSAGE } from '../helpers/cueErrorMessage';
+import { CUE_SIGNED_OUT_ERROR } from '../helpers/cueSignedOut';
 
 // SAYSO-353: shared between the onMicRecoveryFailed setter and the onMicRecoverySucceeded
 // guarded-clear below — a single source of truth avoids the two drifting out of sync.
@@ -145,7 +146,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
     // local resources. Reads the store directly so a stale closure can't skip the
     // teardown. SAYSO-335.
     const handleSessionExpired = useCallback(() => {
-        useCoachWindowStore.setState({ error: { message: 'Your session has expired. Please re-login from the main window.' } });
+        useCoachWindowStore.setState({ error: CUE_SIGNED_OUT_ERROR });
         useCoachWindowStore.getState().cue_handleLocalTeardown().catch(reportCoachError);
     }, []);
     useSessionExpiry(handleSessionExpired);
@@ -176,6 +177,12 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
         } finally {
             setIsOpeningSubscription(false);
         }
+    };
+
+    // Main opens the login window and closes this one, so the always-on-top coach
+    // can't cover it. There's no session to keep: Cue never started (SAYSO-792).
+    const handleSignIn = () => {
+        window.electron?.ipcRenderer?.send('coach:open-sign-in');
     };
 
     const handleRequestStop = useCallback(() => {
@@ -633,6 +640,9 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
                         label: isOpeningSubscription ? 'Opening…' : 'Manage',
                         onClick: handleOpenSubscription,
                         disabled: isOpeningSubscription,
+                    } : coachWindowError.action === 'sign-in' ? {
+                        label: 'Sign in',
+                        onClick: handleSignIn,
                     } : undefined}
                     onDismiss={clearError}
                 />

@@ -4,6 +4,7 @@ import { isAxiosError } from 'axios';
 import { cue_startStreaming, cue_stopStreaming } from '../coachWindow/services/cueService';
 import { cue_removeExpired, cue_removeTooOld, cue_sortByPriority } from '../coachWindow/helpers/cueQueueHelpers';
 import { CUE_STOP_MESSAGE, cueBillingRefusal, cueStartErrorMessage, isSubscriptionRefusal } from '../coachWindow/helpers/cueErrorMessage';
+import { cueUnauthorizedError, isUnauthorizedError } from '../coachWindow/helpers/cueSignedOut';
 import apiClient from '../config/axios';
 import { getAccountProfile } from '@/utils/getAccountProfile';
 import { getSystemTimeZone } from '@/utils/systemTimeZone';
@@ -62,6 +63,13 @@ const getInitialSharedState = () => ({
     sessionData: null,
     error: null,
 })
+
+/** Main's auth state; an unreadable state counts as signed out. */
+const isSignedIn = async (): Promise<boolean> => {
+    const state = await window.electron?.ipcRenderer?.invoke('auth:get-state').catch(() => null) as
+        { isAuthenticated?: boolean } | null | undefined;
+    return state?.isAuthenticated === true;
+};
 
 let openWindowCheckInterval: NodeJS.Timeout | null = null;
 let openWindowTimeoutId: NodeJS.Timeout | null = null;
@@ -197,8 +205,9 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
             const response = await apiClient.post('/cue/session/new', payload);
             return response.data;
         } catch (error: any) {
+            const unauthorized = isUnauthorizedError(error) ? cueUnauthorizedError(error, await isSignedIn()) : null;
             const account = isSubscriptionRefusal(error) ? await getAccountProfile() : null;
-            const refusal = cueBillingRefusal(error, account);
+            const refusal = unauthorized ?? cueBillingRefusal(error, account);
             set({
                 error: refusal ?? {
                     message: error.response?.data?.error ?? error.message ?? 'Failed to start session. Please try again.',

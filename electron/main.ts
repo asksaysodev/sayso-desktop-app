@@ -2693,6 +2693,16 @@ ipcMain.on('close-coach-window', () => {
   }
   global.coachWindow = null;
 });
+// "Sign in" on the coach's signed-out banner (SAYSO-792). Opens (or focuses) the
+// login window and closes the coach, which is always on top and would cover it.
+// Cue never started, so there is no session to persist.
+ipcMain.on('coach:open-sign-in', () => {
+  createSplashWindow({ reason: 'session-expired' });
+  if (global.coachWindow && !global.coachWindow.isDestroyed()) {
+    global.coachWindow.close();
+  }
+  global.coachWindow = null;
+});
 // Handler for getting coach window state
 ipcMain.on('get-coach-window-state', (event: Electron.IpcMainInvokeEvent) => {
   event.sender.send('coach-window-state', {
