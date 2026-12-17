@@ -24,12 +24,6 @@ export interface CueInsight {
   id: string;
 }
 
-export interface CueParams {
-  sessionId: string;
-  token: string;
-  timing?: import('./shared/cueStartTiming').CueStartRequestTiming;
-}
-
 export interface UploadAudioChunkMetadata {
   accountId?: string;
   prospectId?: string;

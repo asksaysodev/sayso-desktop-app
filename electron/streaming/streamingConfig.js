@@ -45,6 +45,7 @@ if (CHUNK_CONFIG.targetSizeMs < CHUNK_CONFIG.minSizeMs ||
 // WebSocket connection configuration
 const CONNECTION_CONFIG = {
   timeout: 30000,           // 30 seconds
+  secondDialAfter: 2000,    // A connection normally opens in well under 1 second
   reconnectAttempts: 3      // Max reconnection attempts
 };
 

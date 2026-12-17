@@ -67,8 +67,7 @@ export interface CoachWindowStore {
     // ========== SHARED STATE ========== //
     isCoachActive: boolean;
     isCoachLoading: boolean;
-    // isCoachLoading because of a start (not a stop): stop flips isCoachActive
-    // off up front, so the two otherwise look the same (SAYSO-566)
+    // Shown as active and already recording, but the session isn't up yet (SAYSO-788)
     isCoachStarting: boolean;
     callDurationInSeconds: number;
     sessionData: SessionData | null;

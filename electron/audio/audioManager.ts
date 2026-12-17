@@ -1,3 +1,5 @@
+import { randomUUID } from 'crypto';
+import { EventEmitter } from 'events';
 import * as os from 'os';
 
 import { app, ipcMain, powerMonitor } from 'electron';
@@ -11,11 +13,11 @@ import { aecCallSummaryTags, createAecCallTracker, formatAecCallSummary, type Ae
 import { shouldRaiseAudioPriority } from './audioPriority';
 import { cpuBusyPercent, createCallAudioTracker, lostMicAudio, sumCpuTimes, type CallAudioStats, type CpuTimes } from './callAudioStats';
 import { isBuildEchoCancellationOn, shouldRunEchoCancellation } from './echoCancellationSetting';
-import { createCueStartTimer, cueStartErrorCode, cueStartNumbers, formatCueStart, isCueStartCancelled, type CueStartSummary, type CueStartTimer } from './cueStartTimer';
+import { createCueStartTimer, cueStartErrorCode, cueStartNumbers, formatCueStart, isCueStartCancelled, type CueStartResult, type CueStartTimer } from './cueStartTimer';
 import { collectMicDiagnostics, installMicDiagnosticsListeners, type MicStartOrigin } from './micDiagnostics';
 import { createMicStarter, MIC_START_MAX_ATTEMPTS, type MicStartAttemptsResult } from './micStartRetry';
 import { createNewInputDetector } from './micStallIdle';
-import type { CueStartFailedReport, CueStartRequestTiming } from '../shared/cueStartTiming';
+import type { CueConnectRequest, CueStartFailedReport, CueStartRequestTiming } from '../shared/cueStartTiming';
 
 // recorder + audioStreamer are CommonJS modules. Require them LAZILY (not at
 // module top): recorder.ts eagerly pulls in the native audio chain
@@ -46,15 +48,26 @@ const CUE_MIC_JS_RESTART_WAIT_MS = 700;
 // — see the lazy getRecorder/getAudioStreamerCtor note above.
 let provider: IAudioProvider | null = null;
 
-// Active Cue streamer (2 audio websockets: user + prospect). Null when idle.
+// Active Cue streamer (2 audio websockets: user + prospect). Null when idle. Set from the press of
+// Start, so it has no sessionId until the server creates the session (SAYSO-788).
 let cueAudioStreamer: any = null;
+
+/** Whether this is still the Cue the user wants: a Stop, a Reset or a new start replaces it. */
+const isCurrentCue = (streamer: any): boolean => cueAudioStreamer === streamer;
+
+/** A Cue between the press of Start and the moment it's fully up. */
+interface CueStart {
+  id: string;
+  streamer: any;
+  timer: CueStartTimer;
+  /** Settles once the mic and the call's audio are being captured, or one of them couldn't be. */
+  capture: Promise<void>;
+  reported: boolean;
+}
+let cueStart: CueStart | null = null;
 
 /** Serialize stop-cue: overlapping IPC invokes await the same teardown (no double native stop). */
 let cueStopInFlight: Promise<{ success: boolean; error?: string; deduped?: boolean }> | null = null;
-
-/** Serialize start-cue: overlapping invokes (double-click, renderer retry) dedupe onto the same
- *  in-flight start instead of interleaving through its multi-await body (SAYSO-355). */
-let cueStartInFlight: Promise<{ success: boolean; error?: string; sessionId?: string; mic?: boolean; screen?: boolean; audio?: SystemAudioPermissionState | null }> | null = null;
 
 /** Per-session telemetry: chunks + bytes forwarded from native callbacks into AudioStreamer, plus
  *  signal levels (SAYSO-428) — byte counts alone read "healthy" for a mic that streams silence. */
@@ -127,6 +140,9 @@ let micRecoveryFailedReportedThisSession = false;
 /** Echo cancellation over the current call: dedupes its Sentry warnings to one per
  *  failure type per call, and builds the one summary per call. Reset at session start. */
 const aecCall = createAecCallTracker();
+let aecCallOpen = false;
+/** Set once the start has worked. A start that failed or was cancelled threw its audio away, so it
+ *  has no numbers to save. */
 let aecCallSessionId: string | null = null;
 /** Pending end-of-call summary. Native emits the final `aec_stopped` from the mic stop, and its
  *  lifecycle events reach JS asynchronously, so the summary waits briefly after teardown. */
@@ -148,7 +164,7 @@ function clearAecSentryScope(): void {
 }
 
 /** How much of the call's audio we captured (SAYSO-737), echo cancellation on or off. Opened and
- *  closed with aecCallSessionId. */
+ *  closed with aecCallOpen. */
 const callAudio = createCallAudioTracker();
 let callAudioPriority = false;
 let callCpuAtStart: CpuTimes | null = null;
@@ -225,6 +241,7 @@ function finishAecCall(): void {
   } finally {
     clearAecSentryScope();
     aecCall.reset(false);
+    aecCallOpen = false;
     aecCallSessionId = null;
   }
 }
@@ -233,19 +250,19 @@ function finishAecCall(): void {
  *  `aec_stopped` can outlive the process, and Electron doesn't await an async before-quit, so the
  *  summary uses the totals so far. No-op when no call is open. */
 export function finishEchoCancellationCallNow(): void {
-  if (aecCallSessionId) finishAecCall();
+  if (aecCallOpen) finishAecCall();
 }
 
 /** Every path that ends a call: stop, failed start, cleanup. No-op when no call is open. */
 function scheduleAecCallSummary(): void {
-  if (!aecCallSessionId) return;
+  if (!aecCallOpen) return;
   callAudio.stop(Date.now());
   if (aecCallSummaryTimer) clearTimeout(aecCallSummaryTimer);
   aecCallSummaryTimer = setTimeout(finishAecCall, AEC_CALL_SUMMARY_DELAY_MS);
 }
 
-function startAecCall(sessionId: string): void {
-  if (aecCallSessionId) finishAecCall();  // previous call's summary still pending
+function startAecCall(): void {
+  if (aecCallOpen) finishAecCall();  // previous call's summary still pending
   let enabledNow = false;
   try {
     enabledNow = provider?.getEchoCancellationState?.()?.enabled ?? false;
@@ -253,11 +270,12 @@ function startAecCall(sessionId: string): void {
     /* treat as off */
   }
   aecCall.reset(enabledNow);
-  aecCallSessionId = sessionId;
+  aecCallOpen = true;
   callAudio.reset();
   callCpuAtStart = sumCpuTimes(os.cpus());
-  // Before the mic starts: audio threads read it as they start.
-  callAudioPriority = shouldRaiseAudioPriority(process.env.AUDIO_PRIORITY_ON, sessionId);
+  // Before the mic starts: audio threads read it as they start. The session has no id yet, so the
+  // split between the two groups uses one of its own.
+  callAudioPriority = shouldRaiseAudioPriority(process.env.AUDIO_PRIORITY_ON, randomUUID());
   const prioritySupported = provider?.setAudioPriority?.(callAudioPriority) ?? false;
   callAudioPriority &&= prioritySupported;
   clearAecSentryScope();
@@ -328,7 +346,7 @@ export function initAudioProvider(): void {
           aecCall.onEvent(event);
           // Only while a call is open: `aec_switched` fires at Cue start, before startAecCall, and a
           // start that fails there would otherwise leave the tags on every later, unrelated error.
-          if (aecCallSessionId) updateAecSentryScope();
+          if (aecCallOpen) updateAecSentryScope();
           // Echo cancellation never costs mic audio (the mic passes through), so its failures stay
           // warnings, and each type reaches Sentry at most once per call.
           // Matched by name: `aec_stats mode=passthrough_failed` also contains `_failed`.
@@ -496,7 +514,33 @@ export function isCueActive(): boolean {
   return cueAudioStreamer !== null;
 }
 
-/** Session id of the active Cue session, or null when idle. */
+/** Starts whose coach window still has work to do, such as closing the session of a start the user
+ *  stopped. Emits a start's id once it's done. */
+const unsettledStarts = new Map<string, Electron.WebContents>();
+const startSettled = new EventEmitter();
+
+/**
+ * Resolves once the coach window's starts have all settled, or after `timeoutMs`. Null when there
+ * are none. The window must stay alive until then: only it learns the id of a session the server
+ * was still creating (SAYSO-788).
+ */
+export function whenCueStartsSettle(sender: Electron.WebContents, timeoutMs: number): Promise<void> | null {
+  const isPending = () => [...unsettledStarts.values()].includes(sender);
+  if (!isPending()) return null;
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timeout);
+      startSettled.off('settled', check);
+      for (const [startId, owner] of unsettledStarts) if (owner === sender) unsettledStarts.delete(startId);
+      resolve();
+    };
+    const check = () => { if (!isPending()) done(); };
+    const timeout = setTimeout(done, timeoutMs);
+    startSettled.on('settled', check);
+  });
+}
+
+/** Session id of the active Cue session, or null when idle or still being created. */
 export function getActiveCueSessionId(): string | null {
   return cueAudioStreamer?.sessionId ?? null;
 }
@@ -510,8 +554,8 @@ export function updateCueToken(token: string): void {
 export function stopCueForSessionExpired(): void {
   // SAYSO-353 review finding: this path never cleared either per-session watchdog, so both kept
   // running against a session whose auth just died. The mic-stall watchdog is the more consequential
-  // gap — its self-clear guard (sessionId mismatch) never fires because cueAudioStreamer stays
-  // non-null with the same sessionId here, so it would otherwise call stopUserStreaming/
+  // gap — its self-clear guard (a different streamer) never fires because cueAudioStreamer stays
+  // the same one here, so it would otherwise call stopUserStreaming/
   // startUserStreaming on a killed session on its next tick.
   clearCueLowAudioTimer();
   clearCueMicStallWatchdog();
@@ -530,15 +574,15 @@ function clearCueLowAudioTimer() {
   }
 }
 
-function scheduleCueLowAudioCheck(sessionId: string) {
+function scheduleCueLowAudioCheck(streamer: any) {
   clearCueLowAudioTimer();
   cueLowAudioTimer = setTimeout(() => {
     cueLowAudioTimer = null;
-    if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
+    if (!isCurrentCue(streamer)) return;
     if (cueCaptureStats.userChunks > 0) return;
     try {
       if (global.coachWindow && !global.coachWindow.isDestroyed()) {
-        global.coachWindow.webContents.send('cue-low-user-audio', { sessionId });
+        global.coachWindow.webContents.send('cue-low-user-audio', { sessionId: streamer.sessionId });
       }
     } catch {
       /* ignore */
@@ -573,7 +617,7 @@ function measurePcmBlock(buffer: Buffer, format: AudioFormat): { peak: number; s
   return { peak, sumSq, samples, durationMs: (samples / format.channels / format.sampleRate) * 1000 };
 }
 
-function trackCueUserLevel(sessionId: string, buffer: Buffer, format: AudioFormat) {
+function trackCueUserLevel(sessionId: string | null, buffer: Buffer, format: AudioFormat) {
   const level = measurePcmBlock(buffer, format);
   if (!level || level.samples === 0) return;
   // Stats describe what we actually send (post-gain). The watchdog subtracts the AGC gain the native
@@ -720,25 +764,26 @@ function formatCueLevelStats(s: CueSessionSummary): string {
 // ─── Mic start with retry (SAYSO-383) ─────────────────────────────────────────
 
 /**
- * Start the user mic for `sessionId` through the shared backoff. Per-attempt failures only log; the
+ * Start the user mic for this Cue through the shared backoff. Per-attempt failures only log; the
  * final failure is reported once here, tagged with the attempt count, and comes back marked
  * `__cueStreamingReported` so start-cue's catch doesn't report it again.
  */
 async function startCueUserMic(
-  sessionId: string,
+  streamer: any,
   streamingCallback: (buffer: Buffer, format: unknown) => void,
   origin: MicStartOrigin,
   maxAttempts: number,
 ): Promise<MicStartAttemptsResult> {
   const result = await micStarter.startWithBackoff({
-    start: () => getRecorder().startUserStreaming({ streamingCallback, origin, sessionId, report: false }),
-    isCurrent: () => !!cueAudioStreamer && cueAudioStreamer.sessionId === sessionId,
+    start: () => getRecorder().startUserStreaming({ streamingCallback, origin, sessionId: streamer.sessionId, report: false }),
+    isCurrent: () => isCurrentCue(streamer),
     maxAttempts,
     onAttemptFailed: (attempt, error: any, retryInMs) => {
       console.warn(`[Cue] Mic start attempt ${attempt}/${maxAttempts} failed (${error?.micStartReason ?? error?.message})` +
-        (retryInMs !== null ? ` — retrying in ${retryInMs}ms` : ''), { sessionId, origin });
+        (retryInMs !== null ? ` — retrying in ${retryInMs}ms` : ''), { sessionId: streamer.sessionId, origin });
     },
   });
+  const { sessionId } = streamer;
 
   if (result.ok) {
     if (result.attempts > 1) console.warn(`[Cue] Mic started on attempt ${result.attempts}`, { sessionId, origin });
@@ -764,16 +809,17 @@ async function startCueUserMic(
   return { ...result, error };
 }
 
-/** The error start-cue throws when the mic never came up. */
+/** An expected end to a start, not a failure worth a Sentry event. The message is the code the
+ *  renderer sees (src/utils/errorReporting.ts). */
+function expectedCueStartError(code: 'cue_start_cancelled' | 'permissions_denied'): Error {
+  const error: any = new Error(code);
+  error.__cueStreamingReported = true;
+  return error;
+}
+
+/** The error a start ends with when the mic never came up. Abandoned: the user stopped mid-retry. */
 function cueMicStartError(result: MicStartAttemptsResult): Error {
-  if (result.abandoned) {
-    // The user stopped (or reset) mid-retry — not a failure worth a Sentry event. The message is
-    // the code the renderer sees (CUE_START_CANCELLED in src/utils/errorReporting.ts).
-    const error: any = new Error('cue_start_cancelled');
-    error.__cueStreamingReported = true;
-    return error;
-  }
-  return result.error as Error;
+  return result.abandoned ? expectedCueStartError('cue_start_cancelled') : result.error as Error;
 }
 
 // ─── Mid-session mic-stall watchdog (SAYSO-353, SAYSO-383) ────────────────────
@@ -889,7 +935,7 @@ async function giveUpCueMicStall(sessionId: string): Promise<void> {
  * from a sleep, which starts a fresh episode. Paused while the Mac sleeps or the screen is locked. This is a JS-side safety net on top of the native backoff
  * recovery (SaysoScheduleMicRouteRecoveryRetry in audio_device_manager.mm), not the primary path.
  */
-function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer: Buffer, format: unknown) => void) {
+function startCueMicStallWatchdog(streamer: any, streamingCallback: (buffer: Buffer, format: unknown) => void) {
   clearCueMicStallWatchdog();
   // Starting a session proves the machine is awake and unlocked. A pause left over from a missed
   // resume/unlock event must not carry into it: the strict input check might never lift it.
@@ -898,10 +944,11 @@ function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer:
   cueMicStallLastUserChunks = cueCaptureStats.userChunks;
 
   cueMicStallTimer = setInterval(async () => {
-    if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) {
+    if (!isCurrentCue(streamer)) {
       clearCueMicStallWatchdog();
       return;
     }
+    const { sessionId } = streamer;
     if (cueMicStallRecovering) return;
 
     const current = cueCaptureStats.userChunks;
@@ -960,7 +1007,7 @@ function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer:
           msSinceLastUserChunk: lastChunkAtMs > 0 ? Date.now() - lastChunkAtMs : null,
         });
         // The snapshot can take up to its timeout; a Stop (or a new session) in that window owns the mic now.
-        if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
+        if (!isCurrentCue(streamer)) return;
         console.warn('[Cue] User audio stalled — no new chunks in', CUE_MIC_STALL_CHECK_MS, 'ms, restarting mic', {
           sessionId,
           diagnostics: diagnostics.summary,
@@ -975,9 +1022,9 @@ function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer:
       }
 
       await getRecorder().stopUserStreaming();
-      if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
+      if (!isCurrentCue(streamer)) return;
       const result = await startCueUserMic(
-        sessionId,
+        streamer,
         streamingCallback,
         'watchdog',
         CUE_MIC_STALL_MAX_RESTARTS - cueMicStallRestarts,
@@ -994,7 +1041,7 @@ function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer:
       // Only touch the module-level guard if we're still looking at the same session — a stale
       // tick from a session that ended (and was replaced by a fresh watchdog for a new session)
       // must not clobber that new watchdog's state (SAYSO-353 review finding).
-      if (cueAudioStreamer && cueAudioStreamer.sessionId === sessionId) {
+      if (isCurrentCue(streamer)) {
         cueMicStallLastUserChunks = cueCaptureStats.userChunks;
         cueMicStallRecovering = false;
       }
@@ -1004,11 +1051,11 @@ function startCueMicStallWatchdog(sessionId: string, streamingCallback: (buffer:
 
 // ─── Mic-delivery watchdog ────────────────────────────────────────────────────
 
-async function waitForCueUserChunks(sessionId: string, maxMs: number): Promise<boolean> {
+async function waitForCueUserChunks(streamer: any, maxMs: number): Promise<boolean> {
   const deadline = Date.now() + maxMs;
   while (Date.now() < deadline) {
     if (cueCaptureStats.userChunks > 0) return true;
-    if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return false;
+    if (!isCurrentCue(streamer)) return false;
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
   return cueCaptureStats.userChunks > 0;
@@ -1016,42 +1063,78 @@ async function waitForCueUserChunks(sessionId: string, maxMs: number): Promise<b
 
 /** If Node never receives mic buffers after native start, stop/start mic once (belt-and-suspenders). */
 async function ensureCueUserMicDeliversJsChunks(
-  sessionId: string,
+  streamer: any,
   streamingCallback: (buffer: Buffer, format: unknown) => void,
   startTimer: CueStartTimer,
 ): Promise<void> {
-  if (await waitForCueUserChunks(sessionId, CUE_MIC_JS_WARMUP_MS)) return;
-  if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
+  if (await waitForCueUserChunks(streamer, CUE_MIC_JS_WARMUP_MS)) return;
+  if (!isCurrentCue(streamer)) return;
   console.warn('[Cue] No user chunks on JS side after native mic start — restarting user streaming once', {
-    sessionId,
+    sessionId: streamer.sessionId,
   });
   await getRecorder().stopUserStreaming();
-  if (!cueAudioStreamer || cueAudioStreamer.sessionId !== sessionId) return;
+  if (!isCurrentCue(streamer)) return;
   // One attempt, but through the shared starter so it keeps the 1s gap after the start just made.
-  const result = await startCueUserMic(sessionId, streamingCallback, 'delivery_check', 1);
+  const result = await startCueUserMic(streamer, streamingCallback, 'delivery_check', 1);
   startTimer.micAttempted(result.attempts);
   if (!result.ok) throw cueMicStartError(result);
-  await waitForCueUserChunks(sessionId, CUE_MIC_JS_RESTART_WAIT_MS);
+  await waitForCueUserChunks(streamer, CUE_MIC_JS_RESTART_WAIT_MS);
 }
 
 // ─── Teardown / cleanup ───────────────────────────────────────────────────────
 
-/**
- * Stop Cue mic + SCK + websocket streamer (shared by stop-cue and defensive start-cue).
- * Does not touch cueStopInFlight mutex.
- */
-async function teardownCueStreamsAndNative(): Promise<void> {
-  clearCueLowAudioTimer();
-  clearCueMicStallWatchdog();
-  if (cueAudioStreamer) {
-    await cueAudioStreamer.stop(false);
-    cueAudioStreamer = null;
-  }
+/** Takes the Cue off the module state in one step, so nothing still running for it can go on and a
+ *  new start can't be torn down by mistake. Pass the result to teardownCueStreamsAndNative. */
+function releaseCue(): { streamer: any; start: CueStart | null } {
+  const released = { streamer: cueAudioStreamer, start: cueStart };
+  cueAudioStreamer = null;
+  cueStart = null;
+  return released;
+}
+
+async function stopNativeCapture(): Promise<void> {
   await getRecorder().stopUserStreaming();
   if (provider) {
     await provider.stopSystemAudioCapture();
     provider.setStreamingCallback(null);
   }
+}
+
+/** The last teardown asked for. They run one at a time, and a new start waits for it: there is one
+ *  mic and one system capture, so a late native stop would cut the new Cue's. */
+let cueTeardown: Promise<void> = Promise.resolve();
+
+/**
+ * Stop Cue mic + SCK + websocket streamer (shared by stop-cue, a failed start and the guard before
+ * a new one). Does not touch cueStopInFlight mutex.
+ */
+function teardownCueStreamsAndNative({ streamer, start }: ReturnType<typeof releaseCue>): Promise<void> {
+  if (start) reportCueStart(start, 'cancelled');
+  const teardown = cueTeardown.then(async () => {
+    clearCueLowAudioTimer();
+    clearCueMicStallWatchdog();
+    // Reports its own errors; the native stops below must run either way.
+    await streamer?.stop(false).catch(() => {});
+    await stopNativeCapture();
+    if (start) {
+      // A mic or tap that was still starting can come up after those stops, and would stay on.
+      await start.capture.catch(() => {});
+      await stopNativeCapture();
+    }
+  });
+  cueTeardown = teardown.catch(() => {});
+  return teardown;
+}
+
+/** Ends a start that didn't work: stops the capture and throws away the audio. */
+async function endCueStart(start: CueStart, result: 'failed' | 'cancelled', errorCode: string | null): Promise<void> {
+  reportCueStart(start, result, errorCode);
+  try {
+    await teardownCueStreamsAndNative(releaseCue());
+  } catch (error) {
+    console.error('[Cue] Error tearing down after failed start:', error);
+  }
+  scheduleAecCallSummary();
 }
 
 /**
@@ -1064,29 +1147,10 @@ export async function cleanupAllAudioCapture(): Promise<void> {
   }
 
   try {
+    // Queued before waiting for a stop in flight, so a new start can't slip in between.
+    await teardownCueStreamsAndNative(releaseCue());
     if (cueStopInFlight) {
       await cueStopInFlight;
-    }
-
-    // 1. Stop user streaming (handles global.userStreamingProcess)
-    await getRecorder().stopUserStreaming();
-
-    // 2. Stop system audio capture (screen recording) via native module
-    if (provider) {
-      await provider.stopSystemAudioCapture();
-      provider.setStreamingCallback(null);
-    }
-
-    // 3. Stop Cue audio streamer
-    if (cueAudioStreamer) {
-      try {
-        await cueAudioStreamer.stop(false);
-        cueAudioStreamer = null;
-      } catch (error) {
-        console.error('[Cleanup] Error stopping cue audio streamer:', error);
-        Sentry.captureException(error);
-        cueAudioStreamer = null;
-      }
     }
 
     if (isDev) {
@@ -1102,7 +1166,7 @@ export async function cleanupAllAudioCapture(): Promise<void> {
 
 // ─── IPC registration ─────────────────────────────────────────────────────────
 
-// IPC classification: start-cue / stop-cue are PLATFORM-DISPATCHED. All native
+// IPC classification: record-cue / start-cue / stop-cue are PLATFORM-DISPATCHED. All native
 // audio capture goes through the active IAudioProvider (mac = ScreenCaptureKit +
 // AVAudioEngine; win32 = the WASAPI native module). See docs/IPC_CONTRACT.md.
 
@@ -1115,15 +1179,17 @@ export async function cleanupAllAudioCapture(): Promise<void> {
 export async function stopCue(): Promise<{ success: boolean; error?: string; deduped?: boolean }> {
   if (cueStopInFlight) {
     const result = await cueStopInFlight;
-    return { ...result, deduped: true };
+    // Unless a new start came in behind that stop: then this one is for it.
+    if (!cueAudioStreamer) return { ...result, deduped: true };
   }
 
+  const released = releaseCue();
   const stopWork = (async (): Promise<{ success: boolean; error?: string }> => {
     const stopAtMs = Date.now();
     callAudio.stop(stopAtMs);
     const statsAtStop = { ...cueCaptureStats };
     const silenceAtStop = { ...cueMicSilence };
-    const sessionIdAtStop: string | null = cueAudioStreamer?.sessionId ?? null;
+    const sessionIdAtStop: string | null = released.streamer?.sessionId ?? null;
     const sessionAtStop = summarizeCueLevelStats(statsAtStop, stopAtMs);
     if (isNoSpeechSession(statsAtStop, silenceAtStop)) {
       // Awaited so the snapshot lands before teardown: native stop clears the opened endpoint id
@@ -1133,7 +1199,7 @@ export async function stopCue(): Promise<{ success: boolean; error?: string; ded
       await reportCueSilentSession(diagnostics, sessionIdAtStop, sessionAtStop, silenceAtStop);
     }
     try {
-      await teardownCueStreamsAndNative();
+      await teardownCueStreamsAndNative(released);
       notifyOnboarding('onboarding:session-stopped');
       console.log(
         `[Cue] Session teardown complete — capture stats: userChunks=${statsAtStop.userChunks} prospectChunks=${statsAtStop.prospectChunks} userBytes=${statsAtStop.userBytes} prospectBytes=${statsAtStop.prospectBytes} ${formatCueLevelStats(sessionAtStop)}`
@@ -1143,7 +1209,6 @@ export async function stopCue(): Promise<{ success: boolean; error?: string; ded
     } catch (error: any) {
       console.error('[MAIN] Error stopping Cue:', error);
       Sentry.captureException(error);
-      cueAudioStreamer = null;
       cueCaptureStats = emptyCueCaptureStats();
       return { success: false, error: error.message };
     } finally {
@@ -1163,8 +1228,12 @@ export async function stopCue(): Promise<{ success: boolean; error?: string; ded
  * worked but was slow: a failed one is already reported as an error, and the breadcrumb puts these
  * numbers on that event.
  */
-function reportCueStart(summary: CueStartSummary, sessionId: string | null): void {
+function reportCueStart(start: CueStart, result: CueStartResult, errorCode: string | null = null): void {
+  if (start.reported) return;
+  start.reported = true;
   try {
+    const { sessionId, heldAtStartMs } = start.streamer;
+    const summary = start.timer.finish(result, errorCode, heldAtStartMs);
     console.log(`[Cue] Start timing — session=${sessionId ?? 'none'} ${formatCueStart(summary)}`);
     const numbers = cueStartNumbers(summary);
     Sentry.addBreadcrumb({
@@ -1189,264 +1258,275 @@ function reportCueStart(summary: CueStartSummary, sessionId: string | null): voi
   }
 }
 
-/** Register the start-cue / stop-cue IPC handlers. Call once during app init. */
+/** Register the record-cue / start-cue / stop-cue IPC handlers. Call once during app init. */
 export function registerCueIpc(deps: CueIpcDeps): void {
   const { checkOSPermissionsGranted, createSplashWindow, sendToOnboardingWindow } = deps;
   notifyOnboarding = sendToOnboardingWindow;
   saveCallAudioStats = deps.saveCallAudioStats;
 
-  // Start Cue (handles 2 audio websockets: user + prospect)
-  ipcMain.handle('start-cue', async (event: Electron.IpcMainInvokeEvent, { sessionId, token, timing }: { sessionId: string, token: string, timing?: CueStartRequestTiming }) => {
-    if (cueStartInFlight) {
-      console.warn('[Cue] start-cue invoked while a start is already in flight — deduping onto it');
-      const result = await cueStartInFlight;
-      return { ...result, deduped: true };
+  /** Starts the mic and the call's audio into this start's streamer, which holds it until connected. */
+  async function captureCueAudio({ streamer, timer }: CueStart): Promise<void> {
+    const throwIfCancelled = () => {
+      if (!isCurrentCue(streamer)) throw expectedCueStartError('cue_start_cancelled');
+    };
+
+    if (!provider) {
+      throw new Error('Native audio module not loaded. Please wait for app initialization.');
     }
-    const startWork = (async (): Promise<{ success: boolean; error?: string; sessionId?: string; mic?: boolean; screen?: boolean; audio?: SystemAudioPermissionState | null }> => {
-    const startTimer = createCueStartTimer(timing);
+    if (typeof provider.startProspectStreaming !== 'function') {
+      throw new Error('startProspectStreaming method not available. Native module may need to be rebuilt.');
+    }
+
+    applySystemAudioBackendOverride();
+    applyEchoCancellationSetting();
+
+    const permsCheck = await checkOSPermissionsGranted();
+    throwIfCancelled();
+    if (!permsCheck.granted) {
+      console.warn('[Cue] OS permissions not granted — mic:', permsCheck.mic, 'screen:', permsCheck.screen);
+      // Surface the splash window; PostAuthRedirect sees permissions are incomplete and routes to /permissions.
+      createSplashWindow();
+      throw expectedCueStartError('permissions_denied');
+    }
+    // S-3: Read once here and carried to the prospect start below, so a grant mid-start can't
+    // flip it halfway.
+    const forceScreenCaptureKitThisSession = !!permsCheck.systemAudioFallback;
+    if (forceScreenCaptureKitThisSession) {
+      console.log(`[Cue] backend_fallback reason=audio_${permsCheck.systemAudio} — ScreenCaptureKit for this session`);
+      Sentry.addBreadcrumb({
+        category: 'cue',
+        message: 'system audio backend fallback to ScreenCaptureKit',
+        data: { systemAudio: permsCheck.systemAudio },
+      });
+    }
+
+    // Both are the previous Cue's: this one's own teardown waits for this function, so it must never
+    // wait for that one. Being current when it reads them is what guarantees it.
+    if (cueStopInFlight) {
+      await cueStopInFlight;
+      throwIfCancelled();
+    }
+    await cueTeardown;
+    throwIfCancelled();
+
+    let systemCaptureActive = false;
+    let micCaptureActive = false;
     try {
-      if (!token) {
-        throw new Error('Token is required');
+      if (typeof provider.isSystemAudioCaptureActive === 'function') {
+        systemCaptureActive = !!(await provider.isSystemAudioCaptureActive());
       }
-
-      if (!sessionId) {
-        throw new Error('SessionId is required');
+      if (typeof provider.isMicrophoneCaptureActive === 'function') {
+        micCaptureActive = !!(await provider.isMicrophoneCaptureActive());
       }
+    } catch (probeErr) {
+      console.warn('[Cue] Could not probe native capture state:', probeErr);
+    }
 
-      if (!provider) {
-        throw new Error('Native audio module not loaded. Please wait for app initialization.');
+    if (systemCaptureActive || micCaptureActive) {
+      console.warn('[Cue] Guard: leftover native capture — stopping it before start', { systemCaptureActive, micCaptureActive });
+      await stopNativeCapture();
+    }
+    throwIfCancelled();
+
+    cueCaptureStats = emptyCueCaptureStats();
+    cueCaptureStats.sessionStartedAtMs = Date.now();
+    cueMicSilence = emptyCueMicSilence();
+    micRecoveryFailedReportedThisSession = false;
+    startAecCall();
+
+    // Set up audio capture callbacks (streaming only - no file saving)
+    const cueUserStreamingCallback = (buffer: Buffer, format: unknown) => {
+      if (!isCurrentCue(streamer)) return;
+      if (cueCaptureStats.userChunks === 0) {
+        timer.recording('user');
+        cueCaptureStats.firstUserBufferAtMs = Date.now();
+        const f = format as AudioFormat;
+        console.log(`[Cue] First mic buffer: ${f?.sampleRate}Hz/${f?.channels}ch/${f?.bitDepth}bit${f?.isFloat ? ' float' : ''}`);
       }
+      cueCaptureStats.userChunks += 1;
+      cueCaptureStats.userBytes += buffer?.length ?? 0;
+      cueCaptureStats.userLastChunkAtMs = Date.now();
+      trackCueUserLevel(streamer.sessionId, buffer, format as AudioFormat);
+      callAudio.onMicChunk(chunkDurationMs(buffer, format as AudioFormat), Date.now());
+      streamer.addUserAudio(buffer, format);
+    };
+    // SAYSO-383: retry a cold-start failure instead of surfacing it on the first native refusal.
+    // Happy path (first attempt works) adds no delay.
+    const micStart = await startCueUserMic(streamer, cueUserStreamingCallback, 'user', MIC_START_MAX_ATTEMPTS);
+    timer.micAttempted(micStart.attempts);
+    if (!micStart.ok) throw cueMicStartError(micStart);
+    throwIfCancelled();
+    callAudio.micOpened(Date.now());
+    await ensureCueUserMicDeliversJsChunks(streamer, cueUserStreamingCallback, timer);
+    throwIfCancelled();
 
-      applySystemAudioBackendOverride();
-      applyEchoCancellationSetting();
-
-      const permsCheck = await checkOSPermissionsGranted();
-      if (!permsCheck.granted) {
-        console.warn('[Cue] OS permissions not granted — mic:', permsCheck.mic, 'screen:', permsCheck.screen);
-        // Surface the splash window; PostAuthRedirect sees permissions are incomplete and routes to /permissions.
-        createSplashWindow();
-        reportCueStart(startTimer.finish('failed', 'permissions_denied'), sessionId);
-        return {
-          success: false,
-          error: 'permissions_denied',
-          mic: permsCheck.mic,
-          screen: permsCheck.screen,
-          audio: permsCheck.systemAudio ?? null,
-        };
-      }
-      // S-3: Read once here and carried to the prospect start below, so a grant mid-start can't
-      // flip it halfway.
-      const forceScreenCaptureKitThisSession = !!permsCheck.systemAudioFallback;
-      if (forceScreenCaptureKitThisSession) {
-        console.log(`[Cue] backend_fallback reason=audio_${permsCheck.systemAudio} — ScreenCaptureKit for this session`);
-        Sentry.addBreadcrumb({
-          category: 'cue',
-          message: 'system audio backend fallback to ScreenCaptureKit',
-          data: { systemAudio: permsCheck.systemAudio },
-        });
-      }
-
-      if (cueStopInFlight) {
-        await cueStopInFlight;
-      }
-
-      let systemCaptureActive = false;
-      let micCaptureActive = false;
-      try {
-        if (typeof provider.isSystemAudioCaptureActive === 'function') {
-          systemCaptureActive = !!(await provider.isSystemAudioCaptureActive());
+    await provider.startProspectStreaming({
+      forceScreenCaptureKit: forceScreenCaptureKitThisSession,
+      streamingCallback: (buffer: Buffer, format: AudioFormat) => {
+        if (!isCurrentCue(streamer)) return;
+        cueCaptureStats.prospectChunks += 1;
+        cueCaptureStats.prospectBytes += buffer?.length ?? 0;
+        if (cueCaptureStats.prospectChunks === 1) {
+          console.log(`[Cue] First prospect buffer: ${format?.sampleRate}Hz/${format?.channels}ch/${format?.bitDepth}bit`);
         }
-        if (typeof provider.isMicrophoneCaptureActive === 'function') {
-          micCaptureActive = !!(await provider.isMicrophoneCaptureActive());
+        trackCueProspectLevel(buffer, format);
+        callAudio.onSystemChunk(chunkDurationMs(buffer, format));
+        streamer.addProspectAudio(buffer, format);
+      }
+    });
+    throwIfCancelled();
+    timer.recording('prospect');
+
+    scheduleCueLowAudioCheck(streamer);
+    startCueMicStallWatchdog(streamer, cueUserStreamingCallback);
+  }
+
+  // The press of Start: records right away, while the server creates the session (SAYSO-788).
+  // Nothing is sent until start-cue brings that session; a failure here is start-cue's to return.
+  ipcMain.handle('record-cue', (event: Electron.IpcMainInvokeEvent, request: CueStartRequestTiming) => {
+    unsettledStarts.set(request.startId, event.sender);
+    const previous = releaseCue();
+    if (previous.streamer) {
+      console.warn('[Cue] Guard: leftover streamer — running teardown before start');
+      teardownCueStreamsAndNative(previous).catch((error) => {
+        console.error('[Cue] Error tearing down the leftover Cue:', error);
+        Sentry.captureException(error);
+      });
+    }
+    const timer = createCueStartTimer(request);
+    const streamer = createCueStreamer(event, timer);
+    const start: CueStart = { id: request.startId, streamer, timer, capture: Promise.resolve(), reported: false };
+    cueAudioStreamer = streamer;
+    cueStart = start;
+    start.capture = captureCueAudio(start);
+    start.capture.catch(() => timer.captureFailed());
+  });
+
+  function createCueStreamer(event: Electron.IpcMainInvokeEvent, startTimer: CueStartTimer): any {
+    // Create AudioStreamer for 2 audio websockets (user + prospect)
+    const AudioStreamer = getAudioStreamerCtor();
+    return new AudioStreamer({
+      onUserConnected: (attempts: number) => {
+        startTimer.connected('user', attempts);
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('cue-status', { user: 'connected' });
+          }
+        } catch (error) {
+          console.error('[Cue] Error sending user connected status:', error);
         }
-      } catch (probeErr) {
-        console.warn('[Cue] Could not probe native capture state:', probeErr);
-      }
-
-      if (cueAudioStreamer || systemCaptureActive || micCaptureActive) {
-        console.warn('[Cue] Guard: leftover streamer or native capture — running teardown before start', {
-          hadStreamer: !!cueAudioStreamer,
-          systemCaptureActive,
-          micCaptureActive
-        });
-        await teardownCueStreamsAndNative();
-      }
-
-      cueCaptureStats = emptyCueCaptureStats();
-      cueCaptureStats.sessionStartedAtMs = Date.now();
-      cueMicSilence = emptyCueMicSilence();
-      micRecoveryFailedReportedThisSession = false;
-      startAecCall(sessionId);
-
-      // Create AudioStreamer for 2 audio websockets (user + prospect)
-      const AudioStreamer = getAudioStreamerCtor();
-      cueAudioStreamer = new AudioStreamer({
-        sessionId: sessionId, // Use provided sessionId from backend
-        onUserConnected: () => {
-          startTimer.connected('user');
-          try {
-            if (!event.sender.isDestroyed()) {
-              event.sender.send('cue-status', { user: 'connected' });
-            }
-          } catch (error) {
-            console.error('[Cue] Error sending user connected status:', error);
+      },
+      onProspectConnected: (attempts: number) => {
+        startTimer.connected('prospect', attempts);
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('cue-status', { prospect: 'connected' });
           }
-        },
-        onProspectConnected: () => {
-          startTimer.connected('prospect');
-          try {
-            if (!event.sender.isDestroyed()) {
-              event.sender.send('cue-status', { prospect: 'connected' });
-            }
-          } catch (error) {
-            console.error('[Cue] Error sending prospect connected status:', error);
+        } catch (error) {
+          console.error('[Cue] Error sending prospect connected status:', error);
+        }
+      },
+      onError: (stream: string, error: Error) => {
+        console.error(`[Cue] ${stream} stream error:`, error);
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('cue-error', { stream, error: error.message });
           }
-        },
-        onError: (stream: string, error: Error) => {
-          console.error(`[Cue] ${stream} stream error:`, error);
-          try {
-            if (!event.sender.isDestroyed()) {
-              event.sender.send('cue-error', { stream, error: error.message });
+        } catch (err) {
+          console.error('[Cue] Error sending error status:', err);
+        }
+      },
+      onMessage: (message: any) => {
+        try {
+          // Forward insight messages to renderer process
+          if (message && message.type === 'insight' && message.data) {
+            // Forward to coach window if it exists
+            if (global.coachWindow && !global.coachWindow.isDestroyed()) {
+              global.coachWindow.webContents.send('cue-insight', message.data);
             }
-          } catch (err) {
-            console.error('[Cue] Error sending error status:', err);
           }
-        },
-        onMessage: (message: any) => {
-          try {
-            // Forward insight messages to renderer process
-            if (message && message.type === 'insight' && message.data) {
-              // Forward to coach window if it exists
-              if (global.coachWindow && !global.coachWindow.isDestroyed()) {
-                global.coachWindow.webContents.send('cue-insight', message.data);
-              }
+
+          if (message && message.type === 'smart_capture' && message.data) {
+            if (global.coachWindow && !global.coachWindow.isDestroyed()) {
+              global.coachWindow.webContents.send('cue-smart-capture', message.data);
             }
+          }
 
-            if (message && message.type === 'smart_capture' && message.data) {
-              if (global.coachWindow && !global.coachWindow.isDestroyed()) {
-                global.coachWindow.webContents.send('cue-smart-capture', message.data);
-              }
-            }
+          if (message && (message.type === 'auto_stop' || message.type === 'session_expired')) {
+            if (global.coachWindow && !global.coachWindow.isDestroyed()) {
+              global.coachWindow.webContents.send(
+                message.type === 'auto_stop' ? 'cue-auto-stop' : 'cue-session-expired'
+              );
 
-            if (message && (message.type === 'auto_stop' || message.type === 'session_expired')) {
-              if (global.coachWindow && !global.coachWindow.isDestroyed()) {
-                global.coachWindow.webContents.send(
-                  message.type === 'auto_stop' ? 'cue-auto-stop' : 'cue-session-expired'
-                );
-
-                if (process.platform === 'darwin') {
-                  app.setBadgeCount(app.getBadgeCount() + 1);
-                  if (app.dock) {
-                    app.dock.bounce('critical');
-                  }
+              if (process.platform === 'darwin') {
+                app.setBadgeCount(app.getBadgeCount() + 1);
+                if (app.dock) {
+                  app.dock.bounce('critical');
                 }
               }
             }
-          } catch (error) {
-            console.error('[Cue] Error handling message:', error);
           }
+        } catch (error) {
+          console.error('[Cue] Error handling message:', error);
         }
-      });
-
-      // Start audio streaming (2 websockets)
-      startTimer.begin('connect');
-      await cueAudioStreamer.start(token);
-      startTimer.begin('mic');
-
-      // Set up audio capture callbacks (streaming only - no file saving)
-      const cueUserStreamingCallback = (buffer: Buffer, format: unknown) => {
-        if (cueAudioStreamer) {
-          if (cueCaptureStats.userChunks === 0) {
-            cueCaptureStats.firstUserBufferAtMs = Date.now();
-            const f = format as AudioFormat;
-            console.log(`[Cue] First mic buffer: ${f?.sampleRate}Hz/${f?.channels}ch/${f?.bitDepth}bit${f?.isFloat ? ' float' : ''}`, { sessionId });
-          }
-          cueCaptureStats.userChunks += 1;
-          cueCaptureStats.userBytes += buffer?.length ?? 0;
-          cueCaptureStats.userLastChunkAtMs = Date.now();
-          trackCueUserLevel(sessionId, buffer, format as AudioFormat);
-          callAudio.onMicChunk(chunkDurationMs(buffer, format as AudioFormat), Date.now());
-          cueAudioStreamer.addUserAudio(buffer, format);
-        }
-      };
-      // SAYSO-383: retry a cold-start failure instead of surfacing it on the first native refusal.
-      // Happy path (first attempt works) adds no delay.
-      const micStart = await startCueUserMic(sessionId, cueUserStreamingCallback, 'user', MIC_START_MAX_ATTEMPTS);
-      startTimer.micAttempted(micStart.attempts);
-      if (!micStart.ok) throw cueMicStartError(micStart);
-      callAudio.micOpened(Date.now());
-      await ensureCueUserMicDeliversJsChunks(sessionId, cueUserStreamingCallback, startTimer);
-      startTimer.begin('system_audio');
-
-      if (!provider) {
-        throw new Error('Native audio module not loaded. Please wait for app initialization.');
       }
+    });
+  }
 
-      if (typeof provider.startProspectStreaming !== 'function') {
-        throw new Error('startProspectStreaming method not available. Native module may need to be rebuilt.');
+  // The session exists: opens both websockets, which then take the audio recorded so far.
+  ipcMain.handle('start-cue', async (_event: Electron.IpcMainInvokeEvent, { startId, sessionId, token, sessionCreatedAtMs }: CueConnectRequest): Promise<{ success: boolean; error?: string; sessionId?: string }> => {
+    const start = cueStart;
+    // Stopped, or replaced by a newer start, while the server created the session.
+    if (start?.id !== startId) return { success: false, error: 'cue_start_cancelled' };
+    const { streamer, timer, capture } = start;
+
+    try {
+      streamer.sessionId = sessionId;
+      timer.sessionCreated(sessionCreatedAtMs);
+      if (!token) {
+        throw new Error('Token is required');
       }
+      // Throws only if recording has already failed: then there is nothing to connect for.
+      await Promise.race([capture, Promise.resolve()]);
 
-      await provider.startProspectStreaming({
-        forceScreenCaptureKit: forceScreenCaptureKitThisSession,
-        streamingCallback: (buffer: Buffer, format: AudioFormat) => {
-          if (cueAudioStreamer) {
-            cueCaptureStats.prospectChunks += 1;
-            cueCaptureStats.prospectBytes += buffer?.length ?? 0;
-            if (cueCaptureStats.prospectChunks === 1) {
-              console.log(`[Cue] First prospect buffer: ${format?.sampleRate}Hz/${format?.channels}ch/${format?.bitDepth}bit`, { sessionId });
-            }
-            trackCueProspectLevel(buffer, format);
-            callAudio.onSystemChunk(chunkDurationMs(buffer, format));
-            cueAudioStreamer.addProspectAudio(buffer, format);
-          }
-        }
-      });
+      timer.connecting();
+      await Promise.all([streamer.start(token, sessionId), capture]);
+      if (!isCurrentCue(streamer)) throw expectedCueStartError('cue_start_cancelled');
 
-      // A Stop during the last steps doesn't throw, it just leaves no streamer.
-      const stillCurrent = cueAudioStreamer?.sessionId === sessionId;
-      reportCueStart(startTimer.finish(stillCurrent ? 'ok' : 'cancelled'), sessionId);
-
-      scheduleCueLowAudioCheck(sessionId);
-      startCueMicStallWatchdog(sessionId, cueUserStreamingCallback);
-
-      if (isDev) {
-        console.log('[Cue] Started session', sessionId, '— stats reset; low-audio check in 4s if no user chunks');
-      }
-
+      cueStart = null;
+      aecCallSessionId = sessionId;
+      reportCueStart(start, 'ok');
       sendToOnboardingWindow('onboarding:session-started');
-      return {
-        success: true,
-        sessionId: sessionId
-      };
+      return { success: true, sessionId };
     } catch (error: any) {
+      // Whoever stopped or replaced it is already tearing it down.
+      if (!isCurrentCue(streamer)) return { success: false, error: 'cue_start_cancelled' };
+      // Signed out mid-start: the streamer was stopped but is still the current one.
+      if (isCueStartCancelled(error)) {
+        await endCueStart(start, 'cancelled', null);
+        return { success: false, error: 'cue_start_cancelled' };
+      }
+
       console.error('[MAIN] Error starting Cue:', error);
-      // Before the capture below, so its event carries the timing breadcrumb.
-      const cancelled = isCueStartCancelled(error);
-      reportCueStart(startTimer.finish(cancelled ? 'cancelled' : 'failed', cancelled ? null : cueStartErrorCode(error)), sessionId ?? null);
+      // Reports the timing before the capture below, so its event carries the breadcrumb.
+      const teardown = endCueStart(start, 'failed', cueStartErrorCode(error));
       if (!error?.__cueStreamingReported && !isTransientNetworkError(error)) {
         Sentry.captureException(error);
       }
-      clearCueLowAudioTimer();
-      clearCueMicStallWatchdog();
-      try {
-        await teardownCueStreamsAndNative();
-      } catch (teardownErr: any) {
-        console.error('[Cue] Error tearing down after failed start:', teardownErr);
-        cueAudioStreamer = null;
-      }
-      scheduleAecCallSummary();
+      await teardown;
       return { success: false, error: error.message };
-    } finally {
-      cueStartInFlight = null;
     }
-    })();
-    cueStartInFlight = startWork;
-    return startWork;
   });
 
-  // A start that failed in the coach window, before start-cue: no session, or no token (SAYSO-789).
-  ipcMain.on('cue-start-failed', (_event, { timing, sessionId, error }: CueStartFailedReport) => {
-    reportCueStart(createCueStartTimer(timing).finish('failed', error), sessionId ?? null);
+  // A start that failed in the coach window, before start-cue: no session, or no token. Nothing
+  // recorded for it is ever sent.
+  ipcMain.handle('cue-start-failed', async (_event, { startId, error }: CueStartFailedReport) => {
+    if (cueStart?.id === startId) await endCueStart(cueStart, 'failed', error);
+  });
+
+  ipcMain.on('cue-start-settled', (_event, startId: string) => {
+    unsettledStarts.delete(startId);
+    startSettled.emit('settled');
   });
 
   // Stop Cue (closes all websockets)
