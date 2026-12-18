@@ -60,7 +60,7 @@ const getInitialSharedState = () => ({
     isCoachActive: false,
     isCoachLoading: false,
     isCoachStarting: false,
-    callDurationInSeconds: 0,
+    isCueSessionCreated: false,
     sessionData: null,
     error: null,
 })
@@ -80,12 +80,16 @@ async function startCueSession(kind: 'start' | 'reset', createSession: () => Pro
     const { setState: set, getState: get } = useCoachWindowStore;
     const attempt: CueStartAttempt = { id: v4(), cancelled: false };
     currentStart = attempt;
-    set({ isCoachActive: true, isCoachStarting: true });
+    set({ isCoachActive: true, isCoachStarting: true, isCueSessionCreated: false });
 
     try {
         const sessionData = await runCueStart(attempt, {
             record: () => cue_startRecording({ startId: attempt.id, kind, pressedAtMs: Date.now() }),
-            createSession,
+            createSession: async () => {
+                const session = await createSession();
+                if (currentStart === attempt) set({ isCueSessionCreated: true });
+                return session;
+            },
             connect: (sessionId, sessionCreatedAtMs) => cue_startStreaming({ startId: attempt.id, sessionId, sessionCreatedAtMs }),
             discard: (error) => cue_discardRecording(attempt.id, error),
             stopSession: (sessionId) => get().cue_stopSession(sessionId),
@@ -126,7 +130,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
     isCoachActive: false,
     isCoachLoading: false,
     isCoachStarting: false,
-    callDurationInSeconds: 0,
+    isCueSessionCreated: false,
     sessionData: null,
     coachFeature: 'cue',
     error: null,
@@ -223,14 +227,6 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
     shared_resetCoach: () => set({
         ...getInitialSharedState(),
     }),
-
-    incrementCallDuration: () => {
-        set((state) => ({
-            callDurationInSeconds: state.callDurationInSeconds + 1
-        }));
-    },
-
-    resetCallDuration: () => set({ callDurationInSeconds: 0 }),
 
     // ========== CUE ACTIONS ========== //
     setLeadType: (leadType) => set((state) => ({
@@ -379,7 +375,6 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
 
     cue_resetStates: () => {
         set({
-            callDurationInSeconds: 0,
             sessionData: null,
             cue: {
                 ...CUE_INITIAL_STATE,
@@ -395,7 +390,7 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
         // user to click this exact button) — mirrors cue_handleStartCue clearing error at the
         // start of its own attempt, not just on success. enabledFeatures stays as it is: the
         // toolbar keeps its controls through a reset, disabled meanwhile (SAYSO-566).
-        set({ error: null, cue: { ...get().cue, isResettingCueSession: true, isInsightsLayoutOpen: false } });
+        set({ error: null, isCueSessionCreated: false, cue: { ...get().cue, isResettingCueSession: true, isInsightsLayoutOpen: false } });
 
         try {
             const currentLeadType = get().cue.leadType;
@@ -408,7 +403,6 @@ export const useCoachWindowStore = create<CoachWindowStore>((set, get) => ({
             }
 
             set({
-                callDurationInSeconds: 0,
                 sessionData: null,
                 cue: {
                     ...CUE_INITIAL_STATE,

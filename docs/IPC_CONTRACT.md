@@ -101,6 +101,7 @@ not a target.
 | `get-coach-window-state` | send | |
 | `get-coach-window-open-state` | invoke | |
 | `resize-coach-window` | send | |
+| `coach-window:ui-rects` | send | `{x, y, width, height}[]` in page coordinates: where the bar and the panels under it are, sent when that changes. macOS only: main checks the cursor against them every 33 ms and turns the coach window's click-through off over them and on elsewhere, so clicks on its transparent part (it stays at the in-call width, wider than the idle bar, SAYSO-811) reach the app behind. Main does the check rather than the page, because the bar is a drag area and a drag area hides the pointer from the page. Ignored on Windows, for the reason at `call-prompt:hover` (SAYSO-813). |
 | `get-coach-work-area-bottom` | invoke | |
 | `get-window-position` / `set-window-position` | invoke / send | |
 | `open-app-settings-window` | send | |
@@ -218,6 +219,7 @@ call site.
 | `cue-error` | Stream error. |
 | `cue-auto-stop` | Server-driven auto-stop. |
 | `cue-cancel-start` | The coach window was closed mid-start: the renderer cancels the start and closes its session (SAYSO-788). |
+| `cue-audio-levels` | `{ user, prospect }`, each 0–1: the loudest block of each side in the last ~66 ms, for the widget's voice bars (SAYSO-811). Sent only for ticks in which audio arrived, so its absence means capture isn't delivering. |
 | `cue-low-user-audio` | Mic-silence warning. |
 | `cue-mic-recovery-failed` | Mid-session mic route recovery exhausted its ~30s backoff (SAYSO-353) — mic audio is lost and the native side has stopped actively retrying, but it is not truly terminal: a later device-change notification can still recover it (see `cue-mic-recovery-succeeded`). The banner tells the user to Reset since that's the reliable fix, not because recovery is provably impossible. |
 | `cue-mic-recovery-succeeded` | Native mic route recovery succeeded after a prior `cue-mic-recovery-failed` was already shown (SAYSO-353) — clears that banner. |

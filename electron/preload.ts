@@ -79,6 +79,11 @@ try {
         ipcRenderer.on('cue-low-user-audio', (_event: Event, data: { sessionId: string }) => callback(data));
         return () => ipcRenderer.removeAllListeners('cue-low-user-audio');
       },
+      // Voice bars (SAYSO-811): about 15 a second while audio arrives, none when it doesn't
+      onAudioLevels: (callback: (levels: { user: number; prospect: number }) => void) => {
+        ipcRenderer.on('cue-audio-levels', (_event: Event, levels: { user: number; prospect: number }) => callback(levels));
+        return () => ipcRenderer.removeAllListeners('cue-audio-levels');
+      },
       onMicRecoveryFailed: (callback: () => void) => {
         ipcRenderer.on('cue-mic-recovery-failed', () => callback());
         return () => ipcRenderer.removeAllListeners('cue-mic-recovery-failed');

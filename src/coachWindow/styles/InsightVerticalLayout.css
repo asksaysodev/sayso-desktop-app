@@ -69,7 +69,8 @@
     align-items: center;
     justify-content: start;
     border-radius: 8px;
-    padding: 10px 14px;
+    /* Room on the right for pin and remove */
+    padding: 10px calc(58 * var(--cw-u)) 10px 14px;
     transition: all 250ms cubic-bezier(0.4, 0, 0.2, 1);
     border: 0.5px solid rgba(255, 255, 255, 0.);
     background: rgba(255, 255, 255, 0.08);
@@ -89,65 +90,63 @@
     animation: macosSlideOutUp 250ms cubic-bezier(0.4, 0, 1, 1) forwards;
 }
 
+/* Pin and remove (SAYSO-811): inside the card's top-right corner, always
+   visible, so they're easy to find without hovering first. Sized in --cw-u
+   so they scale with the toolbar at M and L. The card's right padding
+   (below) keeps the text clear of them. */
 .insights-vertical-layout-item__close-button,
 .insights-vertical-layout-item__pin-button {
     position: absolute;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    top: -4px;
-    border: none;
-    padding: 5px;
-    font-size: var(--cw-fs-icon-sm);
-    color: rgba(255, 255, 255, 0.75);
-    border-radius: 100px;
-    background: var(--sayso-coach-bg);
-    border: 0.5px solid rgba(255, 255, 255, 0.15);
-    box-shadow:
-        0 2px 8px rgba(0, 0, 0, 0.25),
-        inset 0 0.5px 1px rgba(255, 255, 255, 0.1);
-    opacity: 0;
-    pointer-events: none;
-    transition: all 200ms cubic-bezier(0.4, 0, 0.2, 1);
+    /* Centered on the first line of text: the card's 10px padding plus half
+       of a line (line-height 1.45), minus half of the button */
+    top: calc(10px + 0.725 * var(--cw-fs-insight) - 12 * var(--cw-u));
+    display: grid;
+    place-items: center;
+    width: calc(24 * var(--cw-u));
+    height: calc(24 * var(--cw-u));
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: #AAB6C4;
     cursor: pointer;
+    transition: background-color 150ms ease, color 150ms ease;
     z-index: 10;
 }
 
+.insights-vertical-layout-item__close-button svg,
+.insights-vertical-layout-item__pin-button svg {
+    width: calc(12 * var(--cw-u));
+    height: calc(12 * var(--cw-u));
+}
+
 .insights-vertical-layout-item__close-button {
-    right: -4px;
+    right: calc(7 * var(--cw-u));
 }
 
 .insights-vertical-layout-item__pin-button {
-    right: 15px;
+    right: calc(33 * var(--cw-u));
 }
 
+/* Pinned: a white, filled pin */
 .insights-vertical-layout-item__pin-button--active {
-    opacity: 0.55;
-    pointer-events: auto;
-    color: rgba(160, 200, 255, 0.9);
+    color: #fff;
 }
 
-.insights-vertical-layout-item:hover .insights-vertical-layout-item__close-button,
-.insights-vertical-layout-item:hover .insights-vertical-layout-item__pin-button {
-    opacity: 1;
-    pointer-events: auto;
+.insights-vertical-layout-item__pin-button--active svg path:last-child {
+    fill: currentColor;
 }
 
-.insights-vertical-layout-item__close-button:hover,
-.insights-vertical-layout-item__pin-button:hover {
-    background: rgba(60, 85, 110, 0.95);
-    color: rgba(255, 255, 255, 0.95);
-    transform: scale(1.2);
-    box-shadow:
-        0 3px 12px rgba(0, 0, 0, 0.35),
-        inset 0 0.5px 1px rgba(255, 255, 255, 0.15);
+.insights-vertical-layout-item__close-button:hover:not(:disabled),
+.insights-vertical-layout-item__pin-button:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
 }
 
 .insights-vertical-layout-item__close-button:disabled,
 .insights-vertical-layout-item__pin-button:disabled {
     cursor: not-allowed;
-    opacity: 0.2 !important;
-    transform: none;
+    opacity: 0.35;
 }
 
 .insights-vertical-layout-divider {
