@@ -1,18 +1,15 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { useSessionExpiry } from '@/hooks/useSessionExpiry';
 import { useNetworkState } from '@/hooks/useNetworkState';
-import { MdDragIndicator } from 'react-icons/md';
 import { useCoachWindowStore } from '../../store/coachWindowStore';
-import CoachButtons from './CoachButtons';
+import CoachToolbar from './CoachToolbar';
 import InsightsVerticalLayout from './InsightsVerticalLayout';
 import CoachBanner from './CoachBanner';
 import SessionStoppedDialog, { type SessionStoppedReason } from './SessionStoppedDialog';
-import RightSideButtons from './RightSideButtons';
-import LeadTypeLabel from './LeadTypeLabel';
 import useFontSize from '../hooks/useFontSize';
 import usePulseMarketProperty from '../hooks/usePulseMarketProperty';
+import { useEnabledFeatures } from '@/hooks/useEnabledFeatures';
 import ZipCodeDropdown from './ZipCodeDropdown';
-import Pulse from './Pulse';
 import * as Sentry from "@sentry/electron/renderer";
 import { reportCoachError } from '@/utils/errorReporting';
 import { CUE_CONNECTIVITY_MESSAGE } from '../helpers/cueErrorMessage';
@@ -23,26 +20,42 @@ import { CUE_SIGNED_OUT_ERROR } from '../helpers/cueSignedOut';
 const MIC_RECOVERY_FAILED_MESSAGE =
     "Sayso lost your microphone and couldn't reconnect it. Click Reset to start a new session.";
 
-const WINDOW_WIDTH_SIZES = {
-    s: { BASE: 380, MAX_WIDTH: 900 },
-    m: { BASE: 400, MAX_WIDTH: 900 },
-    l: { BASE: 420, MAX_WIDTH: 900 },
-}
+// Whether the user's last session had Pulse: their own setting can turn it off,
+// and only a session reports that (see isPulseEnabled)
+const LAST_SESSION_PULSE_KEY = 'sayso.lastSessionPulse';
+const readLastSessionPulse = (): boolean | null => {
+    try {
+        const v = localStorage.getItem(LAST_SESSION_PULSE_KEY);
+        return v === null ? null : v === 'true';
+    } catch {
+        return null;
+    }
+};
+const writeLastSessionPulse = (on: boolean) => {
+    try { localStorage.setItem(LAST_SESSION_PULSE_KEY, String(on)); } catch { /* storage full or blocked: fine */ }
+};
 
-const WINDOW_HEIGHT_SIZES = {
-    BASE: 54,
-}
+// The toolbar scales with the text size (SAYSO-811): CoachWindow.css --cw-k
+const TOOLBAR_SCALE = { s: 1, m: 1.2, l: 1.4 } as const;
+
+// The bar itself sets the width (CoachWindow.css .main-container): these only bound it.
+// BASE is the call prompt's width, the narrowest the bar ever is.
+const WINDOW_WIDTH_SIZES = { BASE: 354, MAX_WIDTH: 900 };
+
+// The 52px bar, scaled, plus 2
+const toolbarWindowHeight = (fs: keyof typeof TOOLBAR_SCALE) => Math.ceil(52 * TOOLBAR_SCALE[fs]) + 2;
+
+// The Insights panel's bottom row (.insights-footer): always shown since SAYSO-812,
+// because it holds the order switch even when Smart Capture (LPMAMA) is off.
+const INSIGHTS_FOOTER_HEIGHT = 36;
 
 
 interface Props {
     /** Just turned from the prompt (SAYSO-566): the pill grows from the prompt's width. */
     fromPrompt?: boolean;
-    /** Mounted behind the prompt while a start from it runs: listening, but not
-        shown and not sizing the window (the prompt keeps its width). */
-    hidden?: boolean;
 }
 
-export default function CoachWindowMain({ fromPrompt = false, hidden = false }: Props) {
+export default function CoachWindowMain({ fromPrompt = false }: Props) {
     //REFS
     const containerRef = useRef<HTMLDivElement | null>(null);
     const mainContainerRef = useRef<HTMLDivElement | null>(null);
@@ -82,7 +95,18 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
     const handleStopCue = useCoachWindowStore(state => state.cue_handleStopCue);
     const onPressResetSession = useCoachWindowStore(state => state.cue_onPressResetSession);
     const isSmartCaptureEnabled = useCoachWindowStore(state => state.cue.enabledFeatures.includes('smart_capture'));
-    const isPulseEnabled = useCoachWindowStore(state => state.cue.enabledFeatures.includes('pulse'));
+    // The session's features only arrive once it's created, seconds after the Start
+    // press, while the toolbar expands at the press (SAYSO-788/811). Until then: the
+    // company's features, known before the start, and the user's own Pulse setting as
+    // the last session reported it. The session's answer wins once it's here.
+    const sessionHasPulse = useCoachWindowStore(state => state.cue.enabledFeatures.includes('pulse'));
+    const { hasFeature } = useEnabledFeatures();
+    const isPulseEnabled = sessionData
+        ? sessionHasPulse
+        : hasFeature('pulse') && readLastSessionPulse() !== false;
+    useEffect(() => {
+        if (sessionData) writeLastSessionPulse(sessionHasPulse);
+    }, [sessionData, sessionHasPulse]);
     const isResettingCueSession = useCoachWindowStore(state => state.cue.isResettingCueSession);
     const currentfs = useFontSize();
     const { isReconnecting } = useNetworkState();
@@ -105,6 +129,42 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
         if (isZipCodeValid) setIsZipDropdownOpen(true);
     }, [isZipCodeValid]);
 
+    // The window is wider than the bar before and after a call: on macOS, main lets
+    // clicks on the transparent part through to the app behind, checking the cursor
+    // against where the UI is (coach-window:ui-rects). Reported whenever that
+    // changes: a size change (each frame of the bar's grow and shrink too) or a
+    // panel coming or going. Sent only when different.
+    useEffect(() => {
+        const container = containerRef.current;
+        if (!container) return;
+        let lastSent = '';
+        const report = () => {
+            const rects = Array.from(container.children)
+                .filter(el => !el.classList.contains('coach-width-probe'))
+                .map(el => el.getBoundingClientRect())
+                .filter(r => r.width > 0 && r.height > 0)
+                .map(r => ({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }));
+            const key = JSON.stringify(rects);
+            if (key === lastSent) return;
+            lastSent = key;
+            window.electron?.ipcRenderer?.send('coach-window:ui-rects', rects);
+        };
+        const sizes = new ResizeObserver(report);
+        const watch = () => {
+            sizes.disconnect();
+            sizes.observe(container);
+            Array.from(container.children).forEach(el => sizes.observe(el));
+            report();
+        };
+        const panels = new MutationObserver(watch);
+        panels.observe(container, { childList: true });
+        watch();
+        return () => {
+            sizes.disconnect();
+            panels.disconnect();
+        };
+    }, []);
+
     // Fetch the absolute bottom of the work area from the main process so we can
     // accurately constrain the insights list without relying on availTop (Firefox-only).
     useEffect(() => {
@@ -126,19 +186,19 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
         if (!listEl) return;
         const listTop = listEl.getBoundingClientRect().top;
         if (listTop <= 0) return; // not yet in viewport
-        // Reserve: lpmama row (36px) + container bottom padding (9px) + gap after container (6px)
-        const LPMAMA_RESERVE = isSmartCaptureEnabled ? 51 : 0;
+        // Reserve: footer row (36px) + container bottom padding (9px) + gap after container (6px)
+        const FOOTER_RESERVE = INSIGHTS_FOOTER_HEIGHT + 15;
         const BOTTOM_MARGIN = 20;
         // Use IPC-provided workAreaBottom (accurate). Falls back to screen.availHeight,
         // which is conservative by ~menuBarHeight but safe.
         const screenBottom = workAreaBottomRef.current ?? window.screen.availHeight;
-        const available = screenBottom - window.screenY - listTop - LPMAMA_RESERVE - BOTTOM_MARGIN;
+        const available = screenBottom - window.screenY - listTop - FOOTER_RESERVE - BOTTOM_MARGIN;
         const newMax = Math.max(150, Math.round(available));
         // Update the ref synchronously so getHeightByCurrentState() can use it immediately
         // in the same call stack, before React re-renders with the new state.
         insightsListMaxHeightRef.current = newMax;
         setInsightsListMaxHeight(prev => prev !== newMax ? newMax : prev);
-    }, [isInsightsLayoutOpen, isSmartCaptureEnabled]);
+    }, [isInsightsLayoutOpen]);
     
     // By the time this fires the credentials are already gone, so POST /cue/session/stop
     // could only 401 — persisting the session is main's job now, before it tears auth
@@ -198,33 +258,34 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
         if (!ref || !ref?.current) return 0;
 
         const actualHeight = ref.current?.offsetHeight ?? 0;
-        const totalHeight = WINDOW_HEIGHT_SIZES.BASE + actualHeight + 6;
-        return totalHeight; 
+        const totalHeight = toolbarWindowHeight(currentfs) + actualHeight + 6;
+        return totalHeight;
     }
-    
-    // The pill animates between its prompt / idle / active widths, and the
+
+    // The bar animates between its prompt / idle / active widths, and the
     // window can't animate with it. So the window takes the larger of where the
-    // pill is and where it's heading: growing, it's at the target right away;
-    // shrinking, it follows the pill down (ResizeObserver) and lands on the
+    // bar is and where it's heading: growing, it's at the target right away;
+    // shrinking, it follows the bar down (ResizeObserver) and lands on the
     // target when the transition ends. Transparent, so the slack never shows.
+    // The bar sits at the window's right edge, and main keeps that edge in place.
     function getWidthByCurrentState() {
-        const fsWidthOptions = WINDOW_WIDTH_SIZES[currentfs];
         const natural = Math.max(
-            mainContainerRef.current?.offsetWidth ?? fsWidthOptions.BASE,
+            mainContainerRef.current?.offsetWidth ?? WINDOW_WIDTH_SIZES.BASE,
             widthProbeRef.current?.offsetWidth ?? 0,
         );
-        return Math.min(fsWidthOptions.MAX_WIDTH, Math.max(fsWidthOptions.BASE, natural));
+        return Math.min(WINDOW_WIDTH_SIZES.MAX_WIDTH, Math.max(WINDOW_WIDTH_SIZES.BASE, natural));
     }
 
     function getHeightByCurrentState() {
         // The banner stacks above whatever else is open, so it adds to its height
         const bannerHeight = errorContainerRef.current ? errorContainerRef.current.offsetHeight + 6 : 0;
+        const toolbarHeight = toolbarWindowHeight(currentfs);
 
         if (showSessionAutoStopped) {
-            return (getTotalHeightWithRef(sessionStoppedDialogRef) || WINDOW_HEIGHT_SIZES.BASE) + bannerHeight;
+            return (getTotalHeightWithRef(sessionStoppedDialogRef) || toolbarHeight) + bannerHeight;
         }
 
-        let height = WINDOW_HEIGHT_SIZES.BASE + bannerHeight;
+        let height = toolbarHeight + bannerHeight;
 
         const showZipDropdown = isZipDropdownOpen && isZipCodeValid && isCoachActive && isPulseEnabled;
         if (showZipDropdown && zipCodeDropdownRef.current) {
@@ -238,11 +299,10 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
                     // Compute height mathematically using scrollHeight (natural size ignoring
                     // max-height) capped by the ref, which is set synchronously by
                     // updateInsightsMaxListHeight before this function is called.
-                    const LPMAMA_HEIGHT = isSmartCaptureEnabled ? 36 : 0;
                     const naturalH = listEl.scrollHeight;
                     const maxH = insightsListMaxHeightRef.current;
                     const listH = maxH !== undefined ? Math.min(naturalH, maxH) : naturalH;
-                    height += (18 + listH + LPMAMA_HEIGHT) + 6 + lpmamaTooltipHeight;
+                    height += (18 + listH + INSIGHTS_FOOTER_HEIGHT) + 6 + lpmamaTooltipHeight;
                 } else {
                     height += insightsLayoutRef.current.offsetHeight + 6 + lpmamaTooltipHeight;
                 }
@@ -253,7 +313,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
                 else if (queueLength === 2) estimatedInsightsHeight = 210;
                 else if (queueLength === 3) estimatedInsightsHeight = 280;
                 else if (queueLength >= 4) estimatedInsightsHeight = 350;
-                height += estimatedInsightsHeight - WINDOW_HEIGHT_SIZES.BASE;
+                height += estimatedInsightsHeight - toolbarHeight;
             }
         }
 
@@ -265,7 +325,6 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
 
         // force: skip the throttle, for the last size after a width transition
         const updateWindowSize = (force = false) => {
-            if (hidden) return;
             if (containerRef.current && window.electronAPI && (force || !isResizing)) {
                 isResizing = true;
                 const windowWidth = getWidthByCurrentState();
@@ -332,7 +391,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
             resizeObserver.disconnect();
             mainContainer?.removeEventListener('transitionend', handleWidthTransitionEnd);
         };
-    }, [hidden, currentInsight, leadType, insightsQueue, isCoachActive, coachFeature, isInsightsLayoutOpen, coachWindowError, isReconnecting, showSessionAutoStopped, currentfs, lpmamaTooltipHeight, isZipCodeValid, isZipDropdownOpen, isPulseEnabled, allResults, pulseError, isPulsePending, updateInsightsMaxListHeight]);
+    }, [currentInsight, leadType, insightsQueue, isCoachActive, coachFeature, isInsightsLayoutOpen, coachWindowError, isReconnecting, showSessionAutoStopped, currentfs, lpmamaTooltipHeight, isZipCodeValid, isZipDropdownOpen, isPulseEnabled, allResults, pulseError, isPulsePending, updateInsightsMaxListHeight]);
 
     /**
      * Handling auto opening of insights layout and unseen insights count for the notification dot
@@ -457,9 +516,8 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
      * socket that died mid-session was silent (SAYSO-346).
      *
      * Scoped to a live session on purpose. A socket failure *at start* rejects
-     * audioStreamer.start() as well, so cue_handleStartCue already surfaces it — without
-     * the isCoachActive gate the same failure would arrive twice, and the second one
-     * would land after the store had reset.
+     * audioStreamer.start() as well, so the start itself already surfaces it — without
+     * the isCoachStarting check the same failure would arrive twice.
      *
      * The every-attempt firing is why `notified` exists: websocketClient re-emits on each
      * reconnect, and the closure resets per session because this effect re-subscribes
@@ -471,7 +529,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
 
         let notified = false;
         const unsubscribe = window.electron.cue.onError(() => {
-            if (notified) return;
+            if (notified || useCoachWindowStore.getState().isCoachStarting) return;
             notified = true;
             // The only producer is a WebSocket failure, so the reason is always
             // connectivity — and the raw payload is an ENOTFOUND-class string that
@@ -483,6 +541,14 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
             unsubscribe();
         };
     }, [isCoachActive, coachFeature]);
+
+    // Main hid this window because it was closed mid-start, and closes it once the start settles
+    useEffect(() => {
+        return window.electron?.ipcRenderer?.on('cue-cancel-start', () => {
+            const { isCoachStarting, cue_handleStopCue } = useCoachWindowStore.getState();
+            if (isCoachStarting) cue_handleStopCue().catch(reportCoachError);
+        });
+    }, []);
 
     useEffect(() => {
         if (!window.electron?.cue?.onAutoStop) {
@@ -549,8 +615,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
     }, [isResettingCueSession]);
 
     useEffect(() => {
-        // Waits until shown: the grow is what the user sees when it takes over
-        if (!isGrowingFromPrompt || hidden) return;
+        if (!isGrowingFromPrompt) return;
         // Two frames: the prompt width has to be painted before it can transition
         let second = 0;
         const first = requestAnimationFrame(() => {
@@ -560,7 +625,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
             cancelAnimationFrame(first);
             cancelAnimationFrame(second);
         };
-    }, [isGrowingFromPrompt, hidden]);
+    }, [isGrowingFromPrompt]);
     
     useEffect(() => {
         if (!sessionData) {
@@ -570,9 +635,13 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
     }, [sessionData])
     
     return (
-        <div className="coach-window" ref={containerRef} style={hidden ? { display: 'none' } : undefined}>
+        <div className={`coach-window${isCoachActive ? ' coach-window--active' : ''}`} ref={containerRef}>
+            {/* Always the in-call width: the window stays that wide before, during and
+                after a call, and the bar grows and shrinks inside it, at its right edge.
+                Resizing the window then would move its left edge, and macOS shows a
+                frame of the old picture in the new bounds: the bar jumps (SAYSO-811). */}
             <div
-                className={`main-container${isCoachActive ? ' active' : ''} coach-width-probe`}
+                className="main-container active coach-width-probe"
                 ref={widthProbeRef}
                 aria-hidden="true"
             />
@@ -584,40 +653,15 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
                 ].filter(Boolean).join(' ')}
                 ref={mainContainerRef}
             >
-                <div className='main-toolbar'>
-                    <div className="coach-window-drag-container">
-                        <div className='coach-window-drag-indicator'>
-                            <MdDragIndicator/>
-                        </div>
-                        {/* <div className="coach-window-divider"></div> */}
-                    </div>
-                    
-                    <div className='inner-content-centered'>
-                        <LeadTypeLabel />
-
-                        <Pulse
-                            isCoachActive={isCoachActive}
-                            isPulseEnabled={isPulseEnabled}
-                            isZipCodeValid={isZipCodeValid}
-                            setIsZipDropdownOpen={setIsZipDropdownOpen}
-                            isZipDropdownOpen={isZipDropdownOpen}
-                            setZipCodeValue={setZipCodeValue}
-                            zipCodeValue={zipCodeValue}
-                            disabled={isResettingCueSession}
-                        />
-
-                        {isCoachActive && !isPulseEnabled && (
-                            <div className="pulse-holder" />
-                        )}
-
-                        <CoachButtons
-                            onRequestStop={coachFeature === 'cue' ? handleRequestStop : undefined}
-                            onRequestReset={coachFeature === 'cue' ? handleRequestReset : undefined}
-                        />
-                    </div>
-
-                    <RightSideButtons />
-                </div>
+                <CoachToolbar
+                    onRequestStop={handleRequestStop}
+                    onRequestReset={handleRequestReset}
+                    isPulseEnabled={isPulseEnabled}
+                    zipCodeValue={zipCodeValue}
+                    setZipCodeValue={setZipCodeValue}
+                    isZipDropdownOpen={isZipDropdownOpen}
+                    setIsZipDropdownOpen={setIsZipDropdownOpen}
+                />
             </div>
 
             {isReconnecting && coachFeature === 'cue' && leadType && (

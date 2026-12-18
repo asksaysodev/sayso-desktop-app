@@ -4,6 +4,8 @@ import { CueMode } from "../types";
 import useCoachSettingsContext from "../context/CoachSettingsContext";
 import useDebounce from "@/hooks/useDebounce";
 import SettingsToggle from "./SettingsToggle";
+import useInsightOrder, { setInsightOrder } from "@/hooks/useInsightOrder";
+import { INSIGHT_ORDER_DESCRIPTION } from "../settingsRegistry";
 
 export default function CueSettings() {
     const [mode, setMode] = useState<CueMode>('condensed');
@@ -11,6 +13,8 @@ export default function CueSettings() {
     const { coachSettings, mutateBufferTime, mutateCueMode } = useCoachSettingsContext();
     const serverValue = useRef<number | undefined>(undefined);
     const debouncedBufferTime = useDebounce(bufferTime, 1500);
+    // Saved on this computer, not on the account (SAYSO-812).
+    const insightOrder = useInsightOrder();
 
     useEffect(() => {
         if (coachSettings?.insight_buffer_time_ms !== undefined) {
@@ -47,6 +51,23 @@ export default function CueSettings() {
                         ]}
                         value={mode}
                         onChange={handleChangeCueMode}
+                    />
+                </div>
+            </div>
+
+            <div id="insight-order" className="cue-setting-item">
+                <div className="cue-setting-left">
+                    <span className="cue-setting-label">Newest insight</span>
+                    <p className="cue-setting-description">{INSIGHT_ORDER_DESCRIPTION}</p>
+                </div>
+                <div className="cue-setting-right">
+                    <SettingsToggle
+                        options={[
+                            { value: 'top', label: 'At the top' },
+                            { value: 'bottom', label: 'At the bottom' },
+                        ]}
+                        value={insightOrder}
+                        onChange={setInsightOrder}
                     />
                 </div>
             </div>

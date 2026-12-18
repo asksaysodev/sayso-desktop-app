@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, app } from 'electron';
 import type { Event } from 'electron';
-import { CueParams } from './globals';
+import type { CueConnectRequest, CueStartFailedReport, CueStartRequestTiming } from './shared/cueStartTiming';
 
 try {
   if (document.documentElement) {
@@ -48,7 +48,9 @@ try {
 
     // Cue API (handles 2 audio websockets + insights websocket)
     cue: {
-      start: (params: CueParams) => ipcRenderer.invoke('start-cue', params),
+      record: (request: CueStartRequestTiming) => ipcRenderer.invoke('record-cue', request),
+      start: (request: CueConnectRequest) => ipcRenderer.invoke('start-cue', request),
+      startFailed: (report: CueStartFailedReport) => ipcRenderer.invoke('cue-start-failed', report),
       stop: () => ipcRenderer.invoke('stop-cue'),
       // Listen for Cue status updates
       onStatus: (callback: (data: any) => void) => {
@@ -76,6 +78,11 @@ try {
       onLowUserAudio: (callback: (data: { sessionId: string }) => void) => {
         ipcRenderer.on('cue-low-user-audio', (_event: Event, data: { sessionId: string }) => callback(data));
         return () => ipcRenderer.removeAllListeners('cue-low-user-audio');
+      },
+      // Voice bars (SAYSO-811): about 15 a second while audio arrives, none when it doesn't
+      onAudioLevels: (callback: (levels: { user: number; prospect: number }) => void) => {
+        ipcRenderer.on('cue-audio-levels', (_event: Event, levels: { user: number; prospect: number }) => callback(levels));
+        return () => ipcRenderer.removeAllListeners('cue-audio-levels');
       },
       onMicRecoveryFailed: (callback: () => void) => {
         ipcRenderer.on('cue-mic-recovery-failed', () => callback());

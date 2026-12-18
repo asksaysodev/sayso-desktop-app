@@ -38,8 +38,10 @@ not a target.
 
 | Channel | Kind | Notes |
 |---|---|---|
-| `start-cue` | invoke | Starts prospect (system-audio) + user (mic) streaming. All native capture goes through the provider; Windows impl = the WASAPI native module. |
-| `cue-start-failed` | send | A start that failed before `start-cue` (creating the session, or no token), so main can log its timing like any other start (SAYSO-789). Starts that reach `start-cue` carry the same numbers in its `timing` field. |
+| `record-cue` | invoke | The press of Start (SAYSO-788). Starts recording prospect (system-audio) + user (mic) and keeps the audio in memory, at most 2 minutes per speaker; nothing is sent yet. All native capture goes through the provider; Windows impl = the WASAPI native module. Returns right away: a capture failure, missing permissions included, comes back from `start-cue`. The renderer makes the `startId` that ties the next channels to this start. |
+| `start-cue` | invoke | The server has created the session: opens both audio sockets, sends what was recorded so far, then streams. Answers `cue_start_cancelled` if that start was stopped or replaced meanwhile. |
+| `cue-start-failed` | invoke | A start that failed before `start-cue` (creating the session, or no token): stops recording, discards the audio and logs the start's timing (SAYSO-789). |
+| `cue-start-settled` | send | The renderer has nothing left to do for that start. A coach window closed mid-start is only hidden until this arrives (10 s at most), so its renderer can close the session on the server. |
 | `stop-cue` | invoke | Tears down both streams + native capture via the provider. |
 
 ### Permissions — **platform-dispatched** (`electron/permissions/permissionsManager.ts` → `IPermissionsProvider`)
@@ -99,6 +101,7 @@ not a target.
 | `get-coach-window-state` | send | |
 | `get-coach-window-open-state` | invoke | |
 | `resize-coach-window` | send | |
+| `coach-window:ui-rects` | send | `{x, y, width, height}[]` in page coordinates: where the bar and the panels under it are, sent when that changes. macOS only: main checks the cursor against them every 33 ms and turns the coach window's click-through off over them and on elsewhere, so clicks on its transparent part (it stays at the in-call width, wider than the idle bar, SAYSO-811) reach the app behind. Main does the check rather than the page, because the bar is a drag area and a drag area hides the pointer from the page. Ignored on Windows, for the reason at `call-prompt:hover` (SAYSO-813). |
 | `get-coach-work-area-bottom` | invoke | |
 | `get-window-position` / `set-window-position` | invoke / send | |
 | `open-app-settings-window` | send | |
@@ -215,6 +218,8 @@ call site.
 | `cue-smart-capture` | Smart-capture items. |
 | `cue-error` | Stream error. |
 | `cue-auto-stop` | Server-driven auto-stop. |
+| `cue-cancel-start` | The coach window was closed mid-start: the renderer cancels the start and closes its session (SAYSO-788). |
+| `cue-audio-levels` | `{ user, prospect }`, each 0–1: the loudest block of each side in the last ~66 ms, for the widget's voice bars (SAYSO-811). Sent only for ticks in which audio arrived, so its absence means capture isn't delivering. |
 | `cue-low-user-audio` | Mic-silence warning. |
 | `cue-mic-recovery-failed` | Mid-session mic route recovery exhausted its ~30s backoff (SAYSO-353) — mic audio is lost and the native side has stopped actively retrying, but it is not truly terminal: a later device-change notification can still recover it (see `cue-mic-recovery-succeeded`). The banner tells the user to Reset since that's the reliable fix, not because recovery is provably impossible. |
 | `cue-mic-recovery-succeeded` | Native mic route recovery succeeded after a prior `cue-mic-recovery-failed` was already shown (SAYSO-353) — clears that banner. |

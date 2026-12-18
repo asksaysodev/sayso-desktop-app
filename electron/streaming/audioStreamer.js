@@ -4,6 +4,7 @@
 const { AudioChunkBuffer } = require('./audioBuffer');
 const { WebSocketClient } = require('./websocketClient');
 const { convertToAssemblyAIFormat } = require('./audioConverter');
+const { createHeldAudio } = require('./heldAudio');
 const { STREAMING_ENDPOINTS, AUDIO_SOURCE_FORMATS } = require('./streamingConfig');
 const axios = require('axios');
 const { reportStreamingError, reportStreamingMessage, streamingErrorCode } = require('./streamingSentry');
@@ -39,6 +40,9 @@ function newReportState() {
  * 3. Check for ready chunks → getReadyChunks()
  * 4. Convert each chunk → convertToAssemblyAIFormat()
  * 5. Send via WebSocket → WebSocketClient.send()
+ *
+ * Takes audio from the moment it's created, before the session exists (SAYSO-788). Whatever a
+ * socket isn't open to take is held, then sent in order when it opens. One instance per start.
  */
 class AudioStreamer {
   /**
@@ -53,7 +57,12 @@ class AudioStreamer {
     this.token = options.token || null;
     this.sessionId = options.sessionId || null;
     this.isStreaming = false;
-    
+    this._stopped = false;
+
+    this._heldAudio = { user: createHeldAudio(), prospect: createHeldAudio() };
+    /** Audio each speaker had waiting when their socket first opened, in ms. */
+    this.heldAtStartMs = {};
+
     // User stream components
     this.userBuffer = new AudioChunkBuffer('user');
     this.userWebSocket = null;
@@ -87,11 +96,12 @@ class AudioStreamer {
   }
 
   /**
-   * Start streaming - Get sessionId and connect both WebSockets
+   * Start streaming - connect both WebSockets and send the audio held so far
    * @param {string} token - Supabase JWT token
+   * @param {string} sessionId - Session ID from the backend
    * @returns {Promise<void>}
    */
-  async start(token) {
+  async start(token, sessionId = this.sessionId) {
     if (this.isStreaming) {
       console.warn('⚠️ [AudioStreamer] Already streaming, skipping start');
       return;
@@ -101,7 +111,16 @@ class AudioStreamer {
       throw new Error('[AudioStreamer] Token is required to start streaming');
     }
 
+    // Stopped before it ever connected, e.g. sign-in expired while the server created the
+    // session. Connecting now would report a start whose audio is all dropped.
+    if (this._stopped) {
+      const error = new Error('[AudioStreamer] Stopped before it started');
+      error.code = 'WS_DISCONNECTED';
+      throw error;
+    }
+
     this.token = token;
+    this.sessionId = sessionId;
 
     // Failure state is per start attempt. Replaced rather than cleared, and not
     // touched in stop(), so a report still in flight — from a previous attempt
@@ -127,7 +146,8 @@ class AudioStreamer {
         token: this.token,
         sessionId: this.sessionId,
         onConnected: () => {
-          if (this.onUserConnected) this.onUserConnected();
+          this._sendHeldAudio('user', this.userWebSocket);
+          if (this.onUserConnected) this.onUserConnected(this.userWebSocket.dials);
         },
         onError: (error) => {
           console.error('❌ [AudioStreamer] User stream error:', error);
@@ -140,7 +160,8 @@ class AudioStreamer {
         token: this.token,
         sessionId: this.sessionId,
         onConnected: () => {
-          if (this.onProspectConnected) this.onProspectConnected();
+          this._sendHeldAudio('prospect', this.prospectWebSocket);
+          if (this.onProspectConnected) this.onProspectConnected(this.prospectWebSocket.dials);
         },
         onError: (error) => {
           console.error('❌ [AudioStreamer] Prospect stream error:', error);
@@ -187,9 +208,7 @@ class AudioStreamer {
       this._userSendReported = false;
       this._prospectSendReported = false;
       this.autoStopping = false;
-      this._routeResetTimer = null;
-      this._logEnergyUntilMs = 0;
-      
+
     } catch (error) {
       console.error('❌ [AudioStreamer] Failed to start streaming:', error);
       // Deliberately not awaited: start() must re-throw now or the Start button
@@ -202,6 +221,20 @@ class AudioStreamer {
       this.isStreaming = false;
       throw error;
     }
+  }
+
+  /**
+   * Sends what was held while this socket was closed. As fast as it can: the server works out how
+   * far behind live each turn is from the audio it has received, so pacing would hide the delay.
+   * @private
+   */
+  _sendHeldAudio(speaker, socket) {
+    const held = this._heldAudio[speaker].take();
+    if (this.heldAtStartMs[speaker] === undefined) this.heldAtStartMs[speaker] = held.ms;
+    if (held.droppedMs > 0) {
+      console.warn(`⚠️ [AudioStreamer] Held audio limit reached: speaker=${speaker} held_ms=${held.ms} dropped_ms=${held.droppedMs}`);
+    }
+    for (const chunk of held.chunks) socket.send(chunk);
   }
 
   /**
@@ -401,10 +434,7 @@ class AudioStreamer {
    * @param {Object} format - Format info { sampleRate, channels, bitDepth, isFloat }
    */
   addUserAudio(buffer, format) {
-    if (!this.isStreaming) {
-      console.warn('⚠️ [AudioStreamer] User audio received but streaming is not active');
-      return; // Silently ignore if not streaming
-    }
+    if (this._stopped) return;
 
     try {
       const routeFormatChanged = this.userBuffer.addAudioData(buffer, format);
@@ -450,9 +480,7 @@ class AudioStreamer {
    * @param {Object} format - Format info { sampleRate, channels, bitDepth, isFloat }
    */
   addProspectAudio(buffer, format) {
-    if (!this.isStreaming) {
-      return; // Silently ignore if not streaming
-    }
+    if (this._stopped) return;
 
     try {
       // Add to buffer
@@ -477,11 +505,6 @@ class AudioStreamer {
    * @private
    */
   _processUserChunks() {
-    if (!this.userWebSocket || !this.userWebSocket.isConnected()) {
-      console.warn('⚠️ [AudioStreamer] User chunks ready but WebSocket not connected');
-      return; // Can't send if not connected
-    }
-
     try {
       const readyChunks = this.userBuffer.getReadyChunks();
       
@@ -514,6 +537,11 @@ class AudioStreamer {
                 console.log(`✅ [AudioStreamer] User chunk energy ok after route change (maxSample=${maxAbs})`);
               }
             }
+          }
+
+          if (!this.userWebSocket?.isConnected()) {
+            this._heldAudio.user.push(convertedBuffer);
+            continue;
           }
 
           // Send via WebSocket
@@ -575,10 +603,6 @@ class AudioStreamer {
    * @private
    */
   _processProspectChunks() {
-    if (!this.prospectWebSocket || !this.prospectWebSocket.isConnected()) {
-      return; // Can't send if not connected
-    }
-
     try {
       const readyChunks = this.prospectBuffer.getReadyChunks();
       
@@ -587,6 +611,11 @@ class AudioStreamer {
           // Convert to AssemblyAI format
           const convertedBuffer = convertToAssemblyAIFormat(chunk.buffer, chunk.format);
           
+          if (!this.prospectWebSocket?.isConnected()) {
+            this._heldAudio.prospect.push(convertedBuffer);
+            continue;
+          }
+
           // Send via WebSocket
           const sent = this.prospectWebSocket.send(convertedBuffer);
           
@@ -643,6 +672,10 @@ class AudioStreamer {
    * @returns {Promise<void>}
    */
   async stop(sendTermination = true) {
+    this._stopped = true;
+    this._heldAudio.user.take();
+    this._heldAudio.prospect.take();
+
     if (!this.isStreaming && !this.userWebSocket && !this.prospectWebSocket) {
       return;
     }

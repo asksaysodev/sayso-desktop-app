@@ -164,7 +164,7 @@ const TrayMenuApp = () => {
   };
 
   const handleOpenHelpCenter = () => {
-    window.electron?.openExternal('https://asksayso.notion.site/helpcenter');
+    window.electron?.openExternal('https://www.asksayso.com/help/');
   };
 
   return (

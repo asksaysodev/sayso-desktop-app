@@ -20,6 +20,7 @@ import sentryConfig from './sentry.config';
 import { WindowManager, type TrayMenuAnchor } from './utils/windowManager';
 import { WINDOW_CONFIG } from './utils/windowConfig';
 import { cornerResizeBounds } from './utils/cornerResize';
+import { isOverCoachUi, parseUiRects, type UiRect } from './utils/coachHitTest';
 import { loadRefreshToken, saveRefreshToken } from './utils/tokenStore';
 import { resetPermissionsIfCertChanged } from './utils/permissionsMigration';
 import { IS_MAC, IS_WINDOWS, ALLOW_VIBRANCY } from './utils/platform';
@@ -3124,6 +3125,9 @@ function getCoachWindowUrl(mode?: 'prompt'): string {
     : `file://${path.join(__dirname, '../dist/coach-window.html')}${query}`;
 }
 
+/** Creating and then closing a session on the server takes 1-2 s. */
+const COACH_CLOSE_MAX_WAIT_MS = 10_000;
+
 // Makes `win` the coach window: a freshly created one, or the prompt window
 // once it's promoted.
 function adoptCoachWindow(coachWindow: BrowserWindowType): void {
@@ -3133,7 +3137,27 @@ function adoptCoachWindow(coachWindow: BrowserWindowType): void {
     coachWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   }
 
-  coachWindow.on('closed', async () => {
+  // Closed while a session starts: gone from the screen and from the rest of main right away, but
+  // destroyed only once its renderer has closed that session on the server (SAYSO-788).
+  let closedMidStart = false;
+  coachWindow.on('close', (event) => {
+    if (isAppQuitting || closedMidStart) return;
+    const settled = audioManager.whenCueStartsSettle(coachWindow.webContents, COACH_CLOSE_MAX_WAIT_MS);
+    if (!settled) return;
+
+    event.preventDefault();
+    closedMidStart = true;
+    coachWindow.hide();
+    coachWindow.webContents.send('cue-cancel-start');
+    onCoachGone();
+    void settled.then(() => { if (!coachWindow.isDestroyed()) coachWindow.destroy(); });
+  });
+
+  coachWindow.on('closed', () => {
+    if (!closedMidStart) void onCoachGone();
+  });
+
+  const onCoachGone = async () => {
     // Before the await below, so a coach reopened meanwhile keeps its own
     // opener and its own reference: only clear the reference if it's still
     // this window.
@@ -3154,7 +3178,7 @@ function adoptCoachWindow(coachWindow: BrowserWindowType): void {
     }
 
     updateTrayMenu();
-  });
+  };
 
   updateTrayMenu();
 }
@@ -3237,6 +3261,7 @@ function promoteCallPromptWindow(focus: boolean): void {
   win.setFocusable(true);
   win.setAlwaysOnTop(true);
   win.setSkipTaskbar(IS_WINDOWS);
+  WindowManager.adoptCoachWindowWidth(win);
   adoptCoachWindow(win);
   win.webContents.send('call-prompt:promoted');
 
@@ -3254,6 +3279,44 @@ function promoteCallPromptWindow(focus: boolean): void {
 }
 
 // Update the resize handler to use WindowManager
+// macOS: the coach window is wider than its bar before and after a call (it
+// stays at the in-call width, SAYSO-811), and clicks on that transparent part go
+// to the app behind. The renderer reports where its UI is (the bar and the
+// panels under it); main checks the cursor against that and turns click-through
+// on and off. Not from page mouse events: the bar is a drag area, and a drag
+// area hides the pointer from the page, so crossing onto or off the grip went
+// unseen. Not on Windows, for the reason given at call-prompt:hover (SAYSO-813).
+const COACH_HIT_TEST_MS = 33;
+let coachUi: { webContentsId: number; rects: UiRect[] } | null = null;
+let coachOverUi: boolean | null = null;
+let coachHitTimer: NodeJS.Timeout | null = null;
+
+function coachHitTestTick(): void {
+  const win = global.coachWindow;
+  if (!win || win.isDestroyed()) {
+    if (coachHitTimer) clearInterval(coachHitTimer);
+    coachHitTimer = null;
+    coachOverUi = null;
+    return;
+  }
+  // Nothing reported by this window yet: leave it clickable
+  if (!win.isVisible() || coachUi?.webContentsId !== win.webContents.id) return;
+  const over = isOverCoachUi(electronScreen.getCursorScreenPoint(), win.getContentBounds(), coachUi.rects);
+  if (over === coachOverUi) return;
+  coachOverUi = over;
+  win.setIgnoreMouseEvents(!over, { forward: true });
+}
+
+ipcMain.on('coach-window:ui-rects', (event, raw: unknown) => {
+  const win = global.coachWindow;
+  if (!IS_MAC || !win || win.isDestroyed() || event.sender !== win.webContents) return;
+  const rects = parseUiRects(raw);
+  if (!rects) return;
+  if (coachUi?.webContentsId !== win.webContents.id) coachOverUi = null;
+  coachUi = { webContentsId: win.webContents.id, rects };
+  coachHitTimer ??= setInterval(coachHitTestTick, COACH_HIT_TEST_MS);
+});
+
 ipcMain.on('resize-coach-window', (event: Electron.IpcMainInvokeEvent, width: number, height: number) => {
   if (global.coachWindow) {
     WindowManager.resizeCoachWindow(global.coachWindow, width, height);

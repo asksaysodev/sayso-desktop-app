@@ -8,11 +8,14 @@ button {
     gap: 6px;
     height: 100%;
     background: transparent;
-    -webkit-app-region: drag;
+    /* Not a drag area: the window is wider than the bar before and after a call,
+       and on macOS clicks on the transparent part go through to the app behind
+       (coach-window:ui-rects); dragging by it would contradict that. The bar is
+       the drag area instead (.main-container). SAYSO-811 */
+    -webkit-app-region: no-drag;
     backdrop-filter: none;
     border: none;
     overflow: visible;
-    cursor: move;
     display: flex;
     flex-direction: column;
     justify-content: flex-start;
@@ -33,683 +36,87 @@ button {
         inset 0 1px 0 rgba(114, 126, 137, 0.6);
 }
 
-.coach-window .main-toolbar{
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    height: 90px !important;
-}
-
-/* Active (SAYSO-566): the toolbar is five groups spread evenly across the
-   fixed-width pill, handle and right-side buttons on the edges: handle | zip |
-   Reset + Stop | timer | right-side buttons. The wrappers in between step out
-   of the way so their children are the toolbar's own items. */
-.coach-window .main-container.active .main-toolbar {
-    justify-content: space-between;
-    column-gap: 12px;
-}
-
-.coach-window .main-container.active .inner-content-centered,
-.coach-window .main-container.active .coach-buttons-container {
-    display: contents;
-}
-
-/* Only reserved room for Pulse while the pill sized itself to its content */
-.coach-window .main-container.active .pulse-holder {
-    display: none;
-}
-
-.coach-window .main-container.active .right-side-buttons-container,
-.coach-window .main-container.active .coach-window-drag-container {
-    margin: 0;
-}
-
-/* Active session's lead type (LeadTypeLabel.tsx): the label pill of
-   production's locked lead-type dropdown. */
-.coach-window .lead-type-label {
-    /* No global border-box reset in this window: keeps the 1px border inside the height */
-    box-sizing: border-box;
-    display: flex;
-    align-items: center;
-    flex-shrink: 0;
-    height: var(--cw-fs-container-height);
-    padding: 0 16px;
-    border: 1px solid rgba(255, 255, 255, 0.234);
-    border-radius: 100px;
-    background-color: #515C6C;
-    color: white;
-    font-size: var(--cw-fs-toolbar-control);
-    opacity: 0.8;
-}
-
-.coach-window .coach-session-controls {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-}
-
-.coach-window .main-container{
+/* The toolbar's bar (SAYSO-811, CoachToolbar.tsx / CoachToolbar.css). Three
+   widths at text size S, scaled 1.2x and 1.4x at M and L (--cw-k):
+   - prompt: CoachPrompt.css --pill-width (354); only the start of the grow
+     when the prompt turns into the coach (.from-prompt)
+   - before and after a call: 442 (handle, the two Start buttons, Close)
+   - in a call: 492 (handle | Maps | Playbooks Insights | voice | Reset Stop)
+   It sits at the window's right edge, and the window keeps its right edge
+   (electron/utils/coachWindowAnchor.ts), so it grows and shrinks to the left
+   and Close lands exactly where Stop was. */
+.coach-window .main-container {
+    -webkit-app-region: drag;
+    cursor: move;
     position: relative;
-    height: 48px;
-    /* Three widths (SAYSO-566), content-box (the 16px padding is on top):
-       - prompt: CoachPrompt.css --pill-width (354) − 16; only the start of the
-         grow when the prompt turns into the coach (.from-prompt)
-       - idle: handle 24 + gap 10 + the two lead buttons (2 × (109 + h) + 10,
-         .lead-start) + right buttons (12 + 2h + 8) = 282 + 4h, ≈ 442px at S
-       - active: production's active pill, so Pulse's market panel and Smart
-         Capture below, sized to this window, keep their room: padding 24 +
-         handle 24 + divider 31 + lead pill (h + 10 + label ≈ 3.64em) + Pulse
-         input (24 + icon 1em + 6 + placeholder) + Reset/Stop/timer (2h + 114)
-         + right buttons (12 + 2h + 8) + the 14px gaps = 281 + 5h + 4.64em +
-         placeholder, ≈ 592px at S; minus 16 for this pill's padding.
-       Extra room lands before the right-side buttons. */
-    --cw-pill-prompt: 338px;
-    --cw-pill-idle: calc(282px + 4 * var(--cw-fs-container-height));
-    --cw-pill-active: calc(
-        265px
-        + 5 * var(--cw-fs-container-height)
-        + 4.64 * var(--cw-fs-toolbar-control)
-        + var(--cw-fs-zip-input-placeholder-width)
-    );
-    width: var(--cw-pill-idle);
-    /* Grows and shrinks between them; clipped so new controls are revealed by
-       the growing pill rather than spilling past it. No overshoot: the window
-       is sized to the target and would cut off anything past it. */
+    box-sizing: border-box;
+    align-self: flex-end;
+    flex: none;
+    height: calc(52 * var(--cw-u));
+    width: calc(442 * var(--cw-u));
+    border-radius: calc(26 * var(--cw-u));
+    /* Clipped, so new controls are revealed by the growing bar rather than
+       spilling past it. No overshoot: the window is sized to the target and
+       would cut off anything past it. */
     overflow: hidden;
     transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1);
-    max-width: 900px;
-    padding:  2px 8px;
-    border-radius: 24px;
-    display: flex;
-    flex-direction: column;
-    /*align-items: center;*/
-    justify-content: center;
 }
 
 .coach-window .main-container.active {
-    width: var(--cw-pill-active);
+    width: calc(492 * var(--cw-u));
 }
 
 .coach-window .main-container.from-prompt {
-    width: var(--cw-pill-prompt);
+    width: 354px;
     transition: none;
 }
 
-/* Same width rules as the pill, without the transition: the width the pill
-   is heading to, which the window is sized to (CoachWindowMain.tsx). */
+/* Same width rules as the bar, without the transition: the width the bar is
+   heading to, which the window is sized to (CoachWindowMain.tsx). */
 .coach-window .main-container.coach-width-probe {
     position: absolute;
     top: 0;
     left: 0;
     height: 0;
-    padding-top: 0;
-    padding-bottom: 0;
     visibility: hidden;
     pointer-events: none;
     transition: none;
 }
 
-@media (prefers-reduced-motion: reduce) {
-    .coach-window .main-container {
-        transition: none;
-    }
+/* The window stays at the in-call width (CoachWindowMain.tsx), so what opens
+   under the bar (banners, the market panel, insights, the stopped dialog)
+   takes the bar's width and right edge, not the window's */
+.coach-window {
+    --cw-bar-w: calc(442 * var(--cw-u));
 }
 
-.coach-window .main-container button, select{
-    -webkit-app-region: no-drag;
+.coach-window--active {
+    --cw-bar-w: calc(492 * var(--cw-u));
 }
 
-.coach-window select:hover{
-    border: none;
-    outline: none;
-}
-
-.coach-window select:focus{
-    border: none;
-    outline: none;
-}
-
-.coach-window select{
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-    height: 32px;
-}
-
-.coach-window .coach-window-drag-container{
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 24px;
-    color: white;
-	margin-right: 10px;
-}
-
-.coach-window .coach-window-drag-indicator {
-    background: none;
-    border: none;
-    padding: 0;
-    margin: 0;
-    color: inherit;
-    font-size: inherit;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: grab;
-    -webkit-app-region: drag;
-}
-
-.coach-window .coach-window-divider{
-    width: 1px;
-    height: 28px;
-    background-color: rgba(255, 255, 255, 0.4);
-    margin: 0 15px;
-}
-
-.coach-window .inner-content-centered {
-    display: flex;
-    width: 100%;
-    align-items: center;
-    gap: 14px;
-}
-
-.coach-window .coach-smart-capture-toggle-container{
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 4px 0;
-}
-.coach-window .coach-smart-capture-toggle-container{
-    pointer-events: none;
-}
-.coach-window .coach-smart-capture-toggle-container p{
-    font-size: 14px;
-    color: white;
-}
-
-.coach-window .coach-smart-capture-toggle{
-    width: 32px;
-    height: 16px;
-    background-color: rgb(175, 172, 172);
-    border-radius: 16px;
-    display: flex;
-    align-items: center;
-    justify-content: start;
-    -webkit-app-region: no-drag;
-    cursor: pointer;
-    transition: justify-content 0.3s ease-in-out;
-    padding: 1px;
-}
-
-.coach-window .coach-smart-capture-toggle span{
-    display: block;
-    width: 14px;
-    height: 14px;
-    background-color: white;
-    border-radius: 100px;
-    box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.1);
-    margin: 0 1px;
-    cursor: pointer;
-}
-
-.coach-window .coach-smart-capture-toggle[data-active="true"] {
-    justify-content: end;
-    transition: justify-content 0.3s ease-in-out;
-    background-color: var(--sayso-success);
-}
-
-.coach-window .pulse-holder{
-    width: 100px;
-}
-.coach-window .zip-code-input-container {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background-color: #3C4A5C;
-    border-radius: 100px;
-    padding: 0 12px;
-    height: var(--cw-fs-container-height);
-    -webkit-app-region: no-drag;
-    cursor: default;
-}
-.coach-window .zip-code-input-container.active {
-    background-color: #487AB3 !important;
-}
-/* Same dim as the toolbar's other disabled controls (e.g. during a reset) */
-.coach-window .zip-code-input-container.disabled {
-    opacity: 0.35;
-    cursor: not-allowed;
-}
-.coach-window .zip-code-input-container.disabled input {
-    cursor: not-allowed;
-}
-.coach-window .zip-code-input-icon {
-    color: #FFF;
-    font-size: var(--cw-fs-toolbar-control);
-    flex-shrink: 0;
-}
-
-.coach-window .zip-code-input {
-    width: var(--cw-fs-zip-input-placeholder-width);
-    background: transparent;
-    border: none;
-    outline: none;
-    color: #fff;
-    -webkit-app-region: no-drag;
-    font-size: var(--cw-fs-toolbar-control);
-    line-height: 1;
-    position: relative;
-    top: 1px;
-}
-
-.coach-window .zip-code-input.valid {
-    width: var(--cw-fs-zip-input-width) !important;
-    padding: 0px !important;
-}
-
-.coach-window .zip-code-input::placeholder {
-    color: rgba(255, 255, 255, 0.6);
-}
-
-.coach-window .zip-code-chevron-toggle {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: transparent;
-    border: none;
-    color: #fff;
-    cursor: pointer;
-    font-size: 16px;
-    flex-shrink: 0;
-    margin-left: 2px;
-    -webkit-app-region: no-drag;
-    transition: opacity 150ms ease;
-}
-
-.coach-window .zip-code-chevron-toggle:hover {
-    opacity: 0.8;
-}
-
-.coach-window .coach-buttons-container{
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-}
-
-.coach-window .coach-buttons-container .coach-button{
-    -webkit-app-region: no-drag;
-    cursor: pointer;
-    border: none;
-    height: var(--cw-fs-container-height);
-    width: var(--cw-fs-container-height);
-    aspect-ratio: 1/1;
-    border-radius: 100px;
-    color: white;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: var(--cw-fs-icon-sm);
-    position: relative;
-}
-
-.open-insights-vertical-layout-button{
-    position: relative;
-    height: 32px;
-    width: 32px;
-    aspect-ratio: 1/1;
-    border-radius: 100px;
-    color: white;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border: none;
-    background-color: var(--sayso-indigo);
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-}
-
-.coach-window .coach-buttons-container .coach-button:hover{
-    opacity: 0.9;
-}
-
-.coach-window .coach-button.pause{
-    background-color: var(--sayso-indigo);
-}
-
-.coach-window .coach-button.stop{
-    background-color: var(--sayso-destructive);
-}
-
-.coach-window .coach-button.reset{
-    background-color: var(--sayso-reset-orange);
-}
-
-.coach-window .coach-button.stop.loading,
-.coach-window .coach-button.reset.loading {
-    opacity: 0.8;
-    cursor: not-allowed;
-}
-
-/* Blocked while the other one works (e.g. Stop during a reset); the one with
-   the spinner keeps its loading look above */
-.coach-window .coach-buttons-container .coach-button:disabled:not(.loading),
-.coach-window .coach-buttons-container .coach-button:disabled:not(.loading):hover {
-    opacity: 0.35;
-    cursor: not-allowed;
-}
-
-.coach-window .coach-button .loading-spinner {
-    position: absolute;
-    color: white;
-    font-size: 16px;
-    animation: spin 1s linear infinite;
-}
-
-.coach-buttons-container .start-coach-button{
-    height: var(--cw-fs-container-height);
-    border: none;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 0 16px 0 14px !important;
-    position: relative;
-    background-color: var(--sayso-blue);
-    color: white;
-    font-size: var(--cw-fs-launch-btn);
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-    border-radius: 100px;
-}
-
-.coach-buttons-container .start-coach-button.loading{
-    opacity: 0.8;
-    cursor: not-allowed;
-}
-
-.coach-buttons-container .start-coach-button:hover{
-    opacity: 0.9;
-}
-
-.coach-buttons-container .start-coach-button:disabled{
-    opacity: 0.35;
-    cursor: not-allowed;
-}
-
-.coach-buttons-container .start-coach-button:disabled:hover{
-    opacity: 0.35;
-}
-
-.coach-buttons-container .hidden{
-    opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-}
-
-.coach-buttons-container .start-coach-button .loading-spinner {
-    position: absolute;
-    /* top: 50%;
-    left: 50%; */
-    transform: translate(-50%, -50%);
-    color: white;
-    font-size: 16px;
-    animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-    from {
-        transform: rotate(0deg);
-    }
-    to {
-        transform: rotate(360deg);
-    }
-}
-
-/* Idle start (SAYSO-566): one button per lead type. While a session starts
-   or stops, both fade out and a status line ("Starting conversation" /
-   "Saving conversation") fades in on its own: a status, not a button, so plain
-   white copy on the widget. When it's done the buttons fade back in. */
-.lead-start {
-    /* 145px at S: fits "Start for Seller" at every size and puts idle between
-       the prompt and active widths. Mirrored in .main-container's
-       --cw-pill-idle. */
-    --ls-width: calc(109px + var(--cw-fs-container-height));
-    --ls-gap: 10px;
-    position: relative;
-    flex-shrink: 0;
-    display: flex;
-    gap: var(--ls-gap);
-    width: calc(2 * var(--ls-width) + var(--ls-gap));
-    height: var(--cw-fs-container-height);
-    -webkit-app-region: no-drag;
-}
-
-.lead-start-button {
-    width: var(--ls-width);
-    height: 100%;
-    border: none;
-    border-radius: 100px;
-    background-color: var(--sayso-blue);
-    color: white;
-    font-size: var(--cw-fs-launch-btn);
-    white-space: nowrap;
-    cursor: pointer;
-    /* Coming back after a status: let the copy clear first */
-    transition:
-        opacity 260ms ease 120ms,
-        transform 260ms ease 120ms,
-        filter 180ms ease;
-}
-
-/* Brightness rather than opacity, so hovering doesn't wait on the delay above */
-.lead-start-button:hover:not(:disabled) {
-    filter: brightness(1.1);
-}
-
-.lead-start-button:disabled {
-    opacity: 0.35;
-    cursor: not-allowed;
-}
-
-.lead-start--busy .lead-start-button {
-    opacity: 0;
-    filter: blur(4px);
-    transform: scale(0.96);
-    pointer-events: none;
-    transition:
-        opacity 180ms ease,
-        transform 180ms ease,
-        filter 180ms ease;
-}
-
-.lead-start-status {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: white;
-    font-size: var(--cw-fs-launch-btn);
-    white-space: nowrap;
-    pointer-events: none;
-    opacity: 0;
-}
-
-/* Keyframes, not a transition, so it also fades in when it mounts already
-   visible (a stop swaps the active controls for this). Comes in as the
-   buttons finish going, then breathes until it's done. */
-.lead-start-status--visible {
-    animation:
-        lead-start-status-in 220ms ease 140ms both,
-        lead-start-breathe 1.4s ease-in-out 360ms infinite;
-}
-
-@keyframes lead-start-status-in {
-    from { opacity: 0; filter: blur(4px); }
-    to { opacity: 1; filter: blur(0); }
-}
-
-@keyframes lead-start-breathe {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.6; }
+.coach-window > :not(.main-container) {
+    box-sizing: border-box;
+    align-self: flex-end;
+    width: var(--cw-bar-w);
+    transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .lead-start-button,
-    .lead-start--busy .lead-start-button {
+    .coach-window .main-container,
+    .coach-window > :not(.main-container) {
         transition: none;
     }
-
-    .lead-start-status--visible {
-        animation: none;
-        opacity: 1;
-    }
-}
-
-.coach-buttons-container .start-coach-button svg{
-    color: white;
-    height: 14px;
-    fill: "currentColor";
-}
-
-.coach-buttons-container .call-duration-container{
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-    height: var(--cw-fs-container-height);
-    width: 90px;
-    background-color: var(--sayso-darkgray);
-    color: white;
-    font-size: var(--cw-fs-launch-btn);
-    -webkit-app-region: no-drag;
-    cursor: default;
-    border-radius: 100px;
-    font-weight: 200;
-}
-
-.right-side-buttons-container {
-    display: flex;
-    gap: 8px;
-    margin-left: 12px;
-}
-
-.coach-window .right-side-coach-button{
-    height: var(--cw-fs-container-height);
-    width: var(--cw-fs-container-height);
-    aspect-ratio: 1/1;
-    border-radius: 100px;
-    color: white;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: var(--cw-fs-icon-sm);
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-    opacity: 0.8;
-    border: none;
-    background: #2B4A6D;
-    position: relative;
-}
-
-.coach-window .right-side-coach-button:hover{
-    opacity: 1;
-    background-color: var(--sayso-indigo);
-}
-
-.coach-window .right-side-coach-button.active {
-    background-color: #487AB3;
-    opacity: 1;
-}
-
-.coach-window .right-side-coach-button.active:hover {
-    background-color: #487AB3;
-}
-
-.coach-window .right-side-coach-button:disabled{
-    opacity: 0.35;
-    cursor: not-allowed;
-}
-
-.coach-window .right-side-coach-button:disabled:hover{
-    opacity: 0.35;
-    background-color: #2B4A6D;
-}
-
-.coach-window .coach-window-insights-container{
-    max-width: 463px;
-    padding: 8px 14px;
-    margin-left: 12px;
-    display: flex;
-    justify-content: start;
-    border-radius: 8px;
-    position: relative;
-    
-    /* Opening animation */
-    animation: slideInFromLeft 0.3s ease-out forwards;
-    opacity: 0;
-    transform: translateX(-20px);
-}
-
-/* Opening animation keyframes */
-@keyframes slideInFromLeft {
-    0% {
-        opacity: 0;
-        transform: translateX(-20px) scale(0.95);
-    }
-    100% {
-        opacity: 1;
-        transform: translateX(0) scale(1);
-    }
-}
-
-/* Closing animation */
-.coach-window .coach-window-insights-container.closing {
-    animation: slideOutToLeft 0.2s ease-in forwards;
-}
-
-@keyframes slideOutToLeft {
-    0% {
-        opacity: 1;
-        transform: translateX(0) scale(1);
-    }
-    100% {
-        opacity: 0;
-        transform: translateX(-20px) scale(0.95);
-    }
-}
-
-.coach-window .coach-window-insights-container::before {
-    content: '';
-    position: absolute;
-    left: -8px;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 0;
-    height: 0;
-    border-top: 8px solid transparent;
-    border-bottom: 8px solid transparent;
-    border-right: 8px solid var(--sayso-indigo);
-}
-
-.coach-window .coach-window-insights-container p {
-    margin: 0;
-    text-align: left;
-    font-size: 14px;
-    font-weight: 400;
-    color: white;
-    line-height: 1.5;
 }
 
 /*zip code dropdown*/
+/* Spacing in --cw-u, so it scales with the toolbar at M and L (SAYSO-811) */
 .zip-code-dropdown {
-    padding: 9px;
+    padding: calc(9 * var(--cw-u));
     display: flex;
     flex-direction: column;
     color: white;
     justify-content: start;
-    border-radius: 16px;
+    border-radius: calc(16 * var(--cw-u));
     background-color: var(--sayso-coach-bg);
     box-shadow: 
         inset 0 1px 0 rgba(114, 126, 137, 0.6);
@@ -720,11 +127,11 @@ button {
 .zip-code-inner-box {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: calc(8 * var(--cw-u));
     align-items: center;
     justify-content: start;
-    border-radius: 8px;
-    padding: 10px 14px;
+    border-radius: calc(8 * var(--cw-u));
+    padding: calc(10 * var(--cw-u)) calc(6 * var(--cw-u));
     transition: all 250ms cubic-bezier(0.4, 0, 0.2, 1);
     border: 0.5px solid rgba(255, 255, 255, 0.15);
     background: rgba(255, 255, 255, 0.08);
@@ -1011,8 +418,10 @@ button {
 
 /* S — default */
 :root {
+    /* The toolbar's scale (SAYSO-811): one pixel at S, times the text step */
+    --cw-k: 1;
+    --cw-u: calc(var(--cw-k) * 1px);
     --cw-fs-container-height: 36px;
-    --cw-fs-toolbar-control: 14px;
     --cw-fs-launch-btn: 14px;
     --cw-fs-insight:          14px;
     --cw-fs-icon:             18px;
@@ -1026,16 +435,14 @@ button {
     --cw-fs-zip-city:         15px;
     --cw-fs-zip-fact:         14px;
     --cw-fs-lpmama:           14px;
-    --cw-fs-zip-input-width: 44px;
-    --cw-fs-zip-input-placeholder-width: 66px;
     --cw-fs-zc-property-tab-fs: 12px;
     --cw-fs-zc-property-tab-padd: 3px 8px;
 }
 
 /* M */
 :root[data-font-size="m"] {
+    --cw-k: 1.2;
     --cw-fs-container-height: 36px;
-    --cw-fs-toolbar-control: 17px;
     --cw-fs-launch-btn: 16px;
     --cw-fs-insight: 16px;
     --cw-fs-icon:             21.6px;
@@ -1049,16 +456,14 @@ button {
     --cw-fs-zip-city:         17px;
     --cw-fs-zip-fact:         16.8px;
     --cw-fs-lpmama:           16px;
-    --cw-fs-zip-input-width: 53px;
-    --cw-fs-zip-input-placeholder-width: 79px;
     --cw-fs-zc-property-tab-fs: 12px;
     --cw-fs-zc-property-tab-padd: 3px 8px;
 }
 
 /* L */
 :root[data-font-size="l"] {
+    --cw-k: 1.4;
     --cw-fs-container-height: 35px;
-    --cw-fs-toolbar-control: 19px;
     --cw-fs-launch-btn: 19px;
     --cw-fs-insight: 18px;
     --cw-fs-icon: 25.2px;
@@ -1072,8 +477,6 @@ button {
     --cw-fs-zip-city: 19px;
     --cw-fs-zip-fact: 18px;
     --cw-fs-lpmama: 17px;
-    --cw-fs-zip-input-width: 62px;
-    --cw-fs-zip-input-placeholder-width: 92px;
     --cw-fs-zc-property-tab-fs: 14px;
     --cw-fs-zc-property-tab-padd: 6px 10px;
 }

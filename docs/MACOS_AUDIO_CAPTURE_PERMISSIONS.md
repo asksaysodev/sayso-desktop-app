@@ -99,7 +99,7 @@ The screen shows a **Microphone** row (unchanged) and a **System audio** row
 `relaunchOnComplete` on the tap backend is **false** if M0 confirms a grant
 applies live (Q3), otherwise **true** (keep "Quit and Reopen").
 
-### Cue start (`start-cue` guard)
+### Cue start (`record-cue` guard; `start-cue` returns the error)
 
 Evaluated in order; first match wins.
 

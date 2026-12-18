@@ -10,6 +10,8 @@ export const LAUNCH_AT_LOGIN_DESCRIPTION = IS_WINDOWS
 
 export const MEETING_DETECTION_DESCRIPTION = 'Ask to launch Sayso when a call starts in your browser';
 
+export const INSIGHT_ORDER_DESCRIPTION = 'Where a new insight appears in the Insights panel. Pinned insights stay at that same end.';
+
 export const ECHO_CANCELLATION_DESCRIPTION = 'Removes the other person’s voice from your mic when you use speakers. If this is disabled, we recommend using Sayso with headphones.';
 
 export interface SettingsRegistryEntry {
@@ -56,6 +58,13 @@ export const SETTINGS_REGISTRY: SettingsRegistryEntry[] = [
         label: 'Mode',
         description: 'Choose how insights are displayed during your call',
         keywords: ['mode', 'display', 'insights', 'full', 'condensed', 'cue'],
+        section: 'cue',
+    },
+    {
+        id: 'insight-order',
+        label: 'Newest insight',
+        description: INSIGHT_ORDER_DESCRIPTION,
+        keywords: ['newest', 'insight', 'insights', 'order', 'sort', 'top', 'bottom', 'reverse', 'first', 'last', 'list', 'cue'],
         section: 'cue',
     },
     {

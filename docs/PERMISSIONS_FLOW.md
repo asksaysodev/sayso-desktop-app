@@ -35,7 +35,7 @@ Most of this document describes macOS, which has the more involved model. The Wi
 ### Platform-dispatched layer (`electron/permissions/`)
 All permission logic goes through `IPermissionsProvider`, dispatched by platform in `electron/permissions/index.ts` (`MacPermissionsProvider` / `WindowsPermissionsProvider`). `permissionsManager.ts` owns the `permissions-*` IPC handlers and the three helpers main uses; handlers never branch on `process.platform`.
 
-- `checkOSPermissionsGranted()` → `provider.checkGranted()` — returns `{ granted, mic, screen }` (live read, non-prompting). Used by the `start-cue` guard.
+- `checkOSPermissionsGranted()` → `provider.checkGranted()` — returns `{ granted, mic, screen }` (live read, non-prompting). Used by the Cue start guard (`record-cue`).
 - `isMicGranted()` → `provider.checkMic()` — mic only. Used by the coach-window gate.
 - `isPermissionsComplete()` → `provider.isComplete()` — macOS: `flag && mic && screen`; Windows: live mic only. Used for startup routing.
 - `provider.requirements` — `{ screen, relaunchOnComplete, systemAudio }`. Windows `{ false, false, 'none' }`. macOS follows the system-audio backend: ScreenCaptureKit `{ true, true, 'screen-recording' }`, Core Audio tap (14.4+) `{ true, false, 'audio-capture' }`, where `screen` means "System Audio Recording" and no relaunch is needed. Returned by `permissions-check` so the permissions screen can lay itself out from it rather than sniffing the platform.
@@ -122,8 +122,8 @@ Grant animations and the success view run only on the tap backend (they need a l
 
 ## Runtime enforcement (Cue session)
 
-`start-cue` (`electron/main.ts`) calls `checkOSPermissionsGranted()` before starting. If not granted:
-- Returns `{ success: false, error: 'permissions_denied', mic, screen }`
+`record-cue` (`electron/audio/audioManager.ts`) calls `checkOSPermissionsGranted()` when Start is pressed, before recording. If not granted, nothing is recorded and:
+- `start-cue` returns `{ success: false, error: 'permissions_denied', mic, screen }`
 - Calls `createSplashWindow()` → `PostAuthRedirect` → `/permissions`
 
 The renderer (`src/store/coachWindowStore.ts`, via the `CUE_PERMISSIONS_DENIED` code in `src/utils/errorReporting.ts`) treats the failed result as a thrown error — it logs to console and does **not** show a toast (silent fail by design); the surfaced permissions window is the user-facing signal.
@@ -181,7 +181,7 @@ Only an explicit denial blocks. Windows has no dialog to resolve an unclear stat
 `requestMic()`: already granted → `{ mic: true, action: 'already-granted' }`. Otherwise it opens `ms-settings:privacy-microphone` via `shell.openExternal` and returns `{ mic: false, action: 'open-settings' }`. `requestScreen()` / `openScreenSettings()` are no-ops.
 
 ### Routing needs nothing new
-The three macOS entry points to `/permissions` all go through the provider, so they work on Windows unchanged: startup (`isPermissionsComplete()` in `main.ts` + `PostAuthRedirect` → `permissions-get-flag`), Cue start (`start-cue` → `checkOSPermissionsGranted()`), and opening the coach window (`isMicGranted()`).
+The three macOS entry points to `/permissions` all go through the provider, so they work on Windows unchanged: startup (`isPermissionsComplete()` in `main.ts` + `PostAuthRedirect` → `permissions-get-flag`), Cue start (`record-cue` → `checkOSPermissionsGranted()`), and opening the coach window (`isMicGranted()`).
 
 ### First-run flow
 The screen lays itself out from `requirements`, so on Windows it renders one row, one hint and no relaunch:
@@ -214,6 +214,6 @@ Flip either switch off in Settings → Privacy & security → Microphone and lau
 - **Non-prompting reads** (CGPreflight); native dialog only on explicit user action
 - **Persisted flag** = `flag && mic && screen`; cleared by the team-id migration
 - **Screen recording binds at launch** → grant requires app restart; "Quit and Reopen" offered optimistically
-- **Runtime guard** in `start-cue` blocks the session and re-opens the permissions screen
+- **Runtime guard** in `record-cue` blocks the session and re-opens the permissions screen
 - **Dev mode can't test permissions on macOS** — package and test the real app
 - **Windows**: mic is the only gate (two global switches, no dialog), status read live, no flag, no relaunch; `requestMic` opens `ms-settings:privacy-microphone`; the screen renders mic-only from `requirements`, polls the live status, and continues through `/`
