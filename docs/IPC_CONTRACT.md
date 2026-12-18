@@ -101,6 +101,7 @@ not a target.
 | `get-coach-window-state` | send | |
 | `get-coach-window-open-state` | invoke | |
 | `resize-coach-window` | send | |
+| `coach-window:over-ui` | send | `boolean`: the pointer is over the bar or a panel under it, sent when it changes. macOS only: turns the coach window's click-through off / on, so clicks on its transparent part (it stays at the in-call width, wider than the idle bar, SAYSO-811) reach the app behind. Ignored on Windows, for the reason at `call-prompt:hover`. |
 | `get-coach-work-area-bottom` | invoke | |
 | `get-window-position` / `set-window-position` | invoke / send | |
 | `open-app-settings-window` | send | |

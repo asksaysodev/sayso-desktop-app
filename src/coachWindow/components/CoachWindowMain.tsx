@@ -129,6 +129,22 @@ export default function CoachWindowMain({ fromPrompt = false }: Props) {
         if (isZipCodeValid) setIsZipDropdownOpen(true);
     }, [isZipCodeValid]);
 
+    // The window is wider than the bar before and after a call: on macOS, main lets
+    // clicks on the transparent part through to the app behind (coach-window:over-ui).
+    // Sent only when it changes. Over the bar or a panel under it counts as UI.
+    useEffect(() => {
+        let overUi: boolean | null = null;
+        const handleMove = (event: MouseEvent) => {
+            const target = event.target as Element | null;
+            const next = !!target?.closest?.('.coach-window > :not(.coach-width-probe)');
+            if (next === overUi) return;
+            overUi = next;
+            window.electron?.ipcRenderer?.send('coach-window:over-ui', next);
+        };
+        document.addEventListener('mousemove', handleMove);
+        return () => document.removeEventListener('mousemove', handleMove);
+    }, []);
+
     // Fetch the absolute bottom of the work area from the main process so we can
     // accurately constrain the insights list without relying on availTop (Firefox-only).
     useEffect(() => {

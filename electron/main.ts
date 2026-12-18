@@ -3278,6 +3278,17 @@ function promoteCallPromptWindow(focus: boolean): void {
 }
 
 // Update the resize handler to use WindowManager
+// macOS: the coach window is wider than its bar before and after a call (it
+// stays at the in-call width, SAYSO-811), and clicks on that transparent part go
+// to the app behind. The renderer says when the pointer is over the bar or a
+// panel; forward keeps the mouse moves coming while clicks pass through. Not on
+// Windows, for the reason given at call-prompt:hover.
+ipcMain.on('coach-window:over-ui', (event, over: boolean) => {
+  const win = global.coachWindow;
+  if (!IS_MAC || !win || win.isDestroyed() || event.sender !== win.webContents) return;
+  win.setIgnoreMouseEvents(over !== true, { forward: true });
+});
+
 ipcMain.on('resize-coach-window', (event: Electron.IpcMainInvokeEvent, width: number, height: number) => {
   if (global.coachWindow) {
     WindowManager.resizeCoachWindow(global.coachWindow, width, height);

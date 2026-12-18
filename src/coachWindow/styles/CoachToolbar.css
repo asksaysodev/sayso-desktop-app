@@ -109,7 +109,7 @@
 .cw-maps {
     -webkit-app-region: no-drag;
     left: calc(28 * var(--cw-u) + var(--cw-g));
-    width: calc(84 * var(--cw-u));
+    width: var(--cw-maps-w);
     border-radius: calc(18 * var(--cw-u));
     background: var(--cw-btn);
     overflow: hidden;
@@ -180,12 +180,28 @@
     width: calc(36 * var(--cw-u));
 }
 
+/* Placed after whatever comes before them: Maps at its current width (wider with
+   a ZIP, wider again while searching), and Playbooks, each only when it's there.
+   With Pulse or Playbooks off, the rest moves left instead of leaving a gap. */
+.cw-bar {
+    --cw-maps-w: calc(84 * var(--cw-u));
+    --cw-has-maps: 1;
+    --cw-has-book: 1;
+}
+
+.cw-bar--no-maps { --cw-has-maps: 0; }
+.cw-bar--no-book { --cw-has-book: 0; }
+
 .cw-book {
-    left: calc(112 * var(--cw-u) + 2 * var(--cw-g));
+    left: calc(28 * var(--cw-u) + var(--cw-g) + var(--cw-has-maps) * (var(--cw-maps-w) + var(--cw-g)));
 }
 
 .cw-ins {
-    left: calc(148 * var(--cw-u) + 2 * var(--cw-g) + var(--cw-i));
+    left: calc(
+        28 * var(--cw-u) + var(--cw-g)
+        + var(--cw-has-maps) * (var(--cw-maps-w) + var(--cw-g))
+        + var(--cw-has-book) * (36 * var(--cw-u) + var(--cw-i))
+    );
 }
 
 .cw-bar .cw-on,
@@ -368,9 +384,7 @@
 }
 
 /* A ZIP is wider than "Maps": room for the same 14 after it as before the icon */
-.cw-bar--zip .cw-maps { width: calc(90 * var(--cw-u)); }
-.cw-bar--zip .cw-book { left: calc(118 * var(--cw-u) + 2 * var(--cw-g)); }
-.cw-bar--zip .cw-ins { left: calc(154 * var(--cw-u) + 2 * var(--cw-g) + var(--cw-i)); }
+.cw-bar--zip { --cw-maps-w: calc(90 * var(--cw-u)); }
 
 /* Searching: Maps grows into the input and covers the voice bars */
 .cw-bar--search .cw-voice {
@@ -378,8 +392,9 @@
     transform: translateX(var(--cw-g));
 }
 
+.cw-bar--search { --cw-maps-w: calc(148 * var(--cw-u) + var(--cw-g)); }
+
 .cw-bar--search .cw-maps {
-    width: calc(148 * var(--cw-u) + var(--cw-g));
     background: #3C5F86;
     box-shadow: inset 0 0 0 1.5px #86BDFF;
 }
@@ -391,9 +406,6 @@
     opacity: 1;
     pointer-events: auto;
 }
-
-.cw-bar--search .cw-book { left: calc(176 * var(--cw-u) + 3 * var(--cw-g)); }
-.cw-bar--search .cw-ins { left: calc(212 * var(--cw-u) + 3 * var(--cw-g) + var(--cw-i)); }
 
 /* Before a call, and while saving: one group, with the inside gap everywhere */
 .cw-leads {

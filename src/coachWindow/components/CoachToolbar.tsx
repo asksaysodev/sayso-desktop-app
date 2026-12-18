@@ -185,6 +185,8 @@ export default function CoachToolbar({
         `cw-bar--${mode}`,
         isSearching && 'cw-bar--search',
         isPulseEnabled && isZipComplete && !isSearching && 'cw-bar--zip',
+        !isPulseEnabled && 'cw-bar--no-maps',
+        !hasFeature('playbooks') && 'cw-bar--no-book',
         closeGuard && 'cw-bar--guard',
         unseenInsightsCount > 0 && !isInsightsOpen && 'cw-bar--fresh',
         insightsCount > 0 && 'cw-bar--lit',
