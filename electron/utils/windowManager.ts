@@ -4,8 +4,9 @@ import { WINDOW_CONFIG } from './windowConfig';
 import { IS_MAC, IS_WINDOWS } from './platform';
 import { anchoredCoachX } from './coachWindowAnchor';
 
-// Coach windows that have had their first sizing: from then on they keep their right edge (SAYSO-811)
-const sizedCoachWindows = new WeakSet<BrowserWindowType>();
+// The width last asked for, per coach window. Once a window has one it keeps its
+// right edge (SAYSO-811); see coachWindowAnchor.ts for why it isn't read back.
+const coachWindowWidths = new WeakMap<BrowserWindowType, number>();
 
 /**
  * What the tray menu popover is positioned against. `'cursor'` is a click on
@@ -189,6 +190,15 @@ class WindowManager {
    * @param {number} height - Desired height
    * @returns {boolean} Success status
    */
+  /**
+   * A window already on screen that becomes the coach (the call prompt, SAYSO-566):
+   * its first coach sizing keeps its right edge, like any later one, so the pill
+   * grows out of the prompt rather than jumping to a new right edge (SAYSO-811).
+   */
+  static adoptCoachWindowWidth(coachWindow: BrowserWindowType) {
+    coachWindowWidths.set(coachWindow, coachWindow.getBounds().width);
+  }
+
   static resizeCoachWindow(coachWindow: BrowserWindowType, width: number, height: number) {
     if (!coachWindow || coachWindow.isDestroyed()) {
       console.warn('WindowManager: Cannot resize - coach window is null or destroyed');
@@ -215,8 +225,8 @@ class WindowManager {
 
     try {
       const bounds = coachWindow.getBounds();
-      const x = anchoredCoachX(bounds, validatedWidth, workArea, !sizedCoachWindows.has(coachWindow));
-      sizedCoachWindows.add(coachWindow);
+      const x = anchoredCoachX(bounds, coachWindowWidths.get(coachWindow) ?? null, validatedWidth, workArea);
+      coachWindowWidths.set(coachWindow, validatedWidth);
       coachWindow.setBounds({ x, y: bounds.y, width: validatedWidth, height: validatedHeight });
       return true;
     } catch (error) {

@@ -3260,6 +3260,7 @@ function promoteCallPromptWindow(focus: boolean): void {
   win.setFocusable(true);
   win.setAlwaysOnTop(true);
   win.setSkipTaskbar(IS_WINDOWS);
+  WindowManager.adoptCoachWindowWidth(win);
   adoptCoachWindow(win);
   win.webContents.send('call-prompt:promoted');
 
