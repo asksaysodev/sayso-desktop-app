@@ -8,11 +8,14 @@ button {
     gap: 6px;
     height: 100%;
     background: transparent;
-    -webkit-app-region: drag;
+    /* Not a drag area: the window is wider than the bar before and after a call,
+       and a drag area hides the pointer from the page, so the transparent part
+       could never turn click-through on (coach-window:over-ui). The bar is the
+       drag area instead (.main-container). SAYSO-811 */
+    -webkit-app-region: no-drag;
     backdrop-filter: none;
     border: none;
     overflow: visible;
-    cursor: move;
     display: flex;
     flex-direction: column;
     justify-content: flex-start;
@@ -43,6 +46,8 @@ button {
    (electron/utils/coachWindowAnchor.ts), so it grows and shrinks to the left
    and Close lands exactly where Stop was. */
 .coach-window .main-container {
+    -webkit-app-region: drag;
+    cursor: move;
     position: relative;
     box-sizing: border-box;
     align-self: flex-end;
