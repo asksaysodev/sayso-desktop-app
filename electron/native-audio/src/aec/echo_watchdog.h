@@ -6,7 +6,8 @@
 // timing step that lands the reference after its echo (where it cannot be
 // cancelled), or a filter stuck after a disturbance. Nothing else in the
 // pipeline would notice, so the watchdog measures the result instead: echo
-// removed while the far end is talking. When that stays low, it compares
+// removed while the far end is talking, against what is normal for this
+// device (learned during the call, with a fixed floor). When that stays low, it compares
 // the mic and the cleaned mic with the reference to tell real uncancelled
 // echo from the rep simply talking, and to find where the echo actually is.
 //
@@ -59,6 +60,14 @@ class EchoWatchdog {
     int lag = 0;         // analysis samples; > 0 = echo after its reference
     double micCorr = 0;  // how much of the mic is that echo
   };
+  // Limits for the current device, in dB of echo removed per judged second.
+  struct Limits {
+    double normal = -1;  // the device's normal, -1 = not known yet
+    double degraded = 0, recovered = 0, healthy = 0;
+  };
+  double NormalDb() const;
+  Limits CurrentLimits() const;
+  void RememberNormal(double removed);
   Match FindEcho(size_t windowSamples) const;
   double ResidualCorrelation(int lag) const;
   void Push(std::vector<float>& ring, const float* frame, size_t samples);
@@ -87,6 +96,10 @@ class EchoWatchdog {
   uint64_t lastLagCheck_ = 0;
   bool echoKnown_ = false;
   int echoLag_ = 0;               // where the echo sits when cancellation works, analysis samples
+  // Echo removed in this device's recent normal seconds (a ring, newest at
+  // normalPos_ - 1 once full): what "degraded" is measured against.
+  std::vector<float> normal_;
+  size_t normalPos_ = 0;
 
   uint64_t detections_ = 0, realignments_ = 0, restarts_ = 0, recoveries_ = 0;
 };

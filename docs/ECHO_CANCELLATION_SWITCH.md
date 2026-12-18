@@ -136,11 +136,14 @@ recover it on their own:
 
 - Lost mic audio (`aec_resynced path=mic reason=mic_gap`) moves the reference
   with the mic at once, so the echo stays aligned.
-- A watchdog checks echo removal every second while the far end talks. If it
-  stays under 6 dB for 2 s, and the cleaned mic still carries the far end's
-  echo, it measures where the echo really is and re-aligns the reference, or
-  restarts the canceller (`aec_degraded … action=realign|restart`), then
-  reports `aec_recovered` once removal is back over 10 dB. The rep talking over
+- A watchdog checks echo removal every second while the far end talks. It
+  learns what is normal for the device during the call, and reacts when
+  removal stays 6 dB under that normal for 2 s (never later than under 6 dB,
+  never earlier than under 8 dB), and the cleaned mic still carries the far
+  end's echo. It then measures where the echo really is and re-aligns the
+  reference, or restarts the canceller
+  (`aec_degraded … normal_db=… limit_db=… action=realign|restart`), and
+  reports `aec_recovered` once removal is back to normal. The rep talking over
   the far end, or a headset, does not trigger it.
 
 The counts are in every `aec_stats` / `aec_stopped` line (`echo_degraded`,

@@ -21,10 +21,21 @@ constexpr int kMaxEchoBehind = 1000;            // 250 ms
 constexpr double kFarEndMeanSquare = 1e-5;
 constexpr int kWindowFrames = 100;              // judged once a second
 constexpr int kMinFarFrames = 30;               // with at least 0.3 s of far-end speech
-// Healthy calls remove 12-17 dB; a lost echo leaves under 6.
+// Healthy calls remove 12-17 dB; a lost echo leaves under 6. Each device has
+// its own normal, though, so the limits follow it: degraded = this many dB
+// under the device's normal, never stricter than kMaxDegradedDb (10 dB and
+// up already counts as working) and always at least kDegradedDb (the fixed
+// floor, also used until the normal is known).
 constexpr double kDegradedDb = 6.0;
+constexpr double kMaxDegradedDb = 8.0;
+constexpr double kDropDb = 6.0;
 constexpr double kRecoveredDb = 10.0;
+constexpr double kRecoveryMarginDb = 2.0;
 constexpr double kHealthyDb = 12.0;
+// The normal: the median of the device's last judged seconds that were not
+// degraded, once there are enough of them.
+constexpr size_t kNormalWindows = 30;
+constexpr size_t kMinNormalWindows = 10;
 constexpr int kLowWindows = 2;                  // two low seconds in a row
 constexpr uint64_t kSettleFrames = 300;         // 3 s for a (re)started engine to converge
 constexpr uint64_t kFirstBackoffFrames = 500;   // 5 s between actions, doubling while they fail
@@ -39,6 +50,11 @@ constexpr double kEchoCorr = 0.3;
 constexpr double kResidualCorr = 0.25;
 constexpr double kLearnCorr = 0.5;
 constexpr int kAlignTolerance = 8;              // 2 ms
+// The engine cancels poorly an echo that sits right at its reference (under
+// ~4 ms after it) or ahead of it. Recovering, the echo is put at least this
+// far after its reference: costs that much mic latency, and only on a device
+// that lost the echo.
+constexpr int kMinEchoLag = 20;                 // 5 ms
 constexpr size_t kLevelHistory = 300;           // 3 s of 10 ms loudness values
 constexpr size_t kLevelWindow = 150;            // compared over 1.5 s
 
@@ -71,12 +87,50 @@ void EchoWatchdog::Reset() {
   frames_ = engineFrame_ = quietUntil_ = backoffFrames_ = actedAt_ = lastLagCheck_ = 0;
   echoKnown_ = false;
   echoLag_ = 0;
+  normal_.clear();
+  normalPos_ = 0;
   detections_ = realignments_ = restarts_ = recoveries_ = 0;
 }
 
 void EchoWatchdog::ForgetEchoPosition() {
   echoKnown_ = false;
   lowWindows_ = 0;
+  // A new device has its own normal.
+  normal_.clear();
+  normalPos_ = 0;
+}
+
+double EchoWatchdog::NormalDb() const {
+  if (normal_.size() < kMinNormalWindows) return -1;
+  std::vector<float> sorted(normal_);
+  std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+  return sorted[sorted.size() / 2];
+}
+
+EchoWatchdog::Limits EchoWatchdog::CurrentLimits() const {
+  Limits l;
+  l.normal = NormalDb();
+  if (l.normal < 0) {
+    l.degraded = kDegradedDb;
+    l.recovered = kRecoveredDb;
+    l.healthy = kHealthyDb;
+    return l;
+  }
+  l.degraded = std::clamp(l.normal - kDropDb, kDegradedDb, kMaxDegradedDb);
+  // Back to normal, or close to it: on a weak device 10 dB may be more than
+  // it ever reaches.
+  l.recovered = std::max(l.degraded + kRecoveryMarginDb, std::min(kRecoveredDb, l.normal - 1.0));
+  l.healthy = std::max(l.recovered, std::min(kHealthyDb, l.normal - 2.0));
+  return l;
+}
+
+void EchoWatchdog::RememberNormal(double removed) {
+  if (normal_.size() < kNormalWindows) {
+    normal_.push_back(static_cast<float>(removed));
+  } else {
+    normal_[normalPos_] = static_cast<float>(removed);
+    normalPos_ = (normalPos_ + 1) % kNormalWindows;
+  }
 }
 
 void EchoWatchdog::OnEngineStarted() {
@@ -197,13 +251,17 @@ EchoWatchdog::Decision EchoWatchdog::OnFrame(const float* reference, const float
   sumMic_ = sumOut_ = 0;
   if (!judged) return d;
 
-  if (actedAt_ != 0 && removed >= kRecoveredDb) {
+  const Limits limits = CurrentLimits();
+  if (actedAt_ != 0 && removed >= limits.recovered) {
     recoveries_++;
     d.events.push_back(Fmt("aec_recovered reduction_db=%.1f after_s=%.1f", removed, (frames_ - actedAt_) / 100.0));
     actedAt_ = 0;
     backoffFrames_ = 0;
   }
-  if (removed >= kHealthyDb && frames_ - lastLagCheck_ >= kLearnEveryFrames) {
+  // Only seconds that look normal teach the normal: not degraded ones, and
+  // none while a recovery is still pending.
+  if (actedAt_ == 0 && removed >= limits.degraded) RememberNormal(removed);
+  if (removed >= limits.healthy && frames_ - lastLagCheck_ >= kLearnEveryFrames) {
     // Cancellation works: remember where the echo is on this device.
     lastLagCheck_ = frames_;
     const Match m = FindEcho(kLearnWindow);
@@ -213,7 +271,7 @@ EchoWatchdog::Decision EchoWatchdog::OnFrame(const float* reference, const float
     }
   }
 
-  lowWindows_ = removed < kDegradedDb ? lowWindows_ + 1 : 0;
+  lowWindows_ = removed < limits.degraded ? lowWindows_ + 1 : 0;
   if (lowWindows_ < kLowWindows || frames_ < quietUntil_) return d;
   lowWindows_ = 0;
   backoffFrames_ = backoffFrames_ == 0 ? kFirstBackoffFrames : std::min(backoffFrames_ * 2, kMaxBackoffFrames);
@@ -230,22 +288,24 @@ EchoWatchdog::Decision EchoWatchdog::OnFrame(const float* reference, const float
   detections_++;
   actedAt_ = frames_;
   // Where the echo should be: where it was while cancellation worked, or, not
-  // known yet, at least not ahead of its reference (which cannot be cancelled).
-  const int target = echoKnown_ ? echoLag_ : std::max(m.lag, 0);
+  // known yet, where it is; in both cases far enough after its reference to
+  // be cancelled.
+  const int target = std::max(echoKnown_ ? echoLag_ : m.lag, kMinEchoLag);
   const std::string expected = echoKnown_ ? Fmt("%.1f", Ms(target)) : "unknown";
+  const std::string normal = limits.normal >= 0 ? Fmt("%.1f", limits.normal) : "unknown";
+  const std::string head = Fmt("aec_degraded reduction_db=%.1f normal_db=%s limit_db=%.1f echo_corr=%.2f "
+                               "residual_corr=%.2f echo_lag_ms=%.1f expected_lag_ms=%s",
+                               removed, normal.c_str(), limits.degraded, m.micCorr, residual, Ms(m.lag),
+                               expected.c_str());
   if (std::abs(m.lag - target) > kAlignTolerance) {
     d.kind = Decision::kRealign;
     d.shiftSamples = static_cast<int64_t>(m.lag - target) * static_cast<int64_t>(kDecimation);
     realignments_++;
-    d.events.push_back(Fmt("aec_degraded reduction_db=%.1f echo_corr=%.2f residual_corr=%.2f echo_lag_ms=%.1f "
-                           "expected_lag_ms=%s action=realign shift_ms=%.1f",
-                           removed, m.micCorr, residual, Ms(m.lag), expected.c_str(), Ms(m.lag - target)));
+    d.events.push_back(head + Fmt(" action=realign shift_ms=%.1f", Ms(m.lag - target)));
   } else {
     d.kind = Decision::kRestart;
     restarts_++;
-    d.events.push_back(Fmt("aec_degraded reduction_db=%.1f echo_corr=%.2f residual_corr=%.2f echo_lag_ms=%.1f "
-                           "expected_lag_ms=%s action=restart",
-                           removed, m.micCorr, residual, Ms(m.lag), expected.c_str()));
+    d.events.push_back(head + " action=restart");
   }
   return d;
 }

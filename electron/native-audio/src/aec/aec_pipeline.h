@@ -168,6 +168,7 @@ class AecPipeline {
     int64_t offset = 0;       // timeline index = outSamples index + offset
     double errEma = 0;        // smoothed timestamp error vs offset, in samples
     double jitterEma = 0;     // mean timing wander of this stream's packets, in samples
+    double driftTrim = 0;     // system audio: the clocks' steady drift, learned (ratio trim)
     bool fifoStarted = false;
     int64_t fifoStart = 0;    // timeline index of fifo[0]
     std::vector<float> fifo;  // 48 kHz samples not yet consumed

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <system_error>
@@ -33,9 +34,12 @@ constexpr double kErrorClampSamples = AecPipeline::kProcessRate * 30 / 1000.0;  
 // off over about this many seconds, within +/-1000 ppm (real clocks differ by
 // tens of ppm). Slow on purpose: drift is a near-constant offset, and a fast
 // correction would follow packet jitter and make the reference waver, which
-// blurs the engine's echo model. At 100 ppm the residual error is ~2 ms, well
-// within the engine's own delay tracking.
+// blurs the engine's echo model. The steady drift is learned as well (below),
+// so no lasting error is left.
 constexpr double kDriftCorrectionSeconds = 20.0;
+// The steady drift itself is learned over about this long (4x the correction
+// time: settles without overshoot).
+constexpr double kDriftLearnSeconds = 80.0;
 constexpr double kMaxRatioTrim = 1e-3;
 constexpr double kTrimDeadbandSamples = AecPipeline::kProcessRate * 1.5 / 1000.0;  // 1.5 ms
 // An error larger than this (a slip trimming would take too long to absorb)
@@ -66,6 +70,9 @@ constexpr int64_t kMaxGapFillSamples = AecPipeline::kProcessRate * 2;
 // missing part is treated as silence. Covers loopback packet jitter; system
 // audio that is not playing anything may send no packets at all.
 constexpr uint64_t kReferenceWaitTicks = 25 * 10000;  // 25 ms
+// The most the watchdog's realignments may move the reference in total, either
+// way (as far as it searches for the echo ahead of its reference).
+constexpr int64_t kMaxReferenceBiasSamples = AecPipeline::kProcessRate / 10;  // 100 ms
 // System audio counts as quiet (nothing to wait for) once no packet has
 // arrived for this long; it delivers a packet about every 10 ms while playing.
 constexpr uint64_t kReferenceIdleTicks = 40 * 10000;  // 40 ms
@@ -631,8 +638,20 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
           // them itself, and trimming on them would only follow jitter.
           const double excess = std::copysign(std::max(std::fabs(track.errEma) - kTrimDeadbandSamples, 0.0),
                                               track.errEma);
-          track.resampler->SetRatioTrim(
-              std::clamp(-excess / (kDriftCorrectionSeconds * kProcessRate), -kMaxRatioTrim, kMaxRatioTrim));
+          // A trim in proportion to the error alone leaves a lasting error
+          // while the clocks drift (drift x 20 s: 2 ms at 100 ppm, 6 ms at
+          // 300 ppm, enough to put the echo ahead of its reference), so the
+          // steady drift is also learned, slowly, and trimmed on its own. It
+          // learns from the whole error, deadband included: jitter averages
+          // out over this long, and an echo right at its reference (some
+          // laptops) is lost to as little as 1-2 ms on the wrong side.
+          const double packetSeconds = static_cast<double>(meta.frames) / meta.sampleRate;
+          track.driftTrim = std::clamp(
+              track.driftTrim -
+                  track.errEma / (kDriftCorrectionSeconds * kDriftLearnSeconds * kProcessRate) * packetSeconds,
+              -kMaxRatioTrim, kMaxRatioTrim);
+          track.resampler->SetRatioTrim(std::clamp(
+              -excess / (kDriftCorrectionSeconds * kProcessRate) + track.driftTrim, -kMaxRatioTrim, kMaxRatioTrim));
         }
       }
     }
@@ -881,7 +900,17 @@ void AecPipeline::ProcessFrames() {
       for (const std::string& e : w.events) {
         emit_(e);
       }
-      if (w.kind == EchoWatchdog::Decision::kRealign) {
+      if (w.kind == EchoWatchdog::Decision::kRealign &&
+          std::llabs(referenceBias_ + w.shiftSamples) > kMaxReferenceBiasSamples) {
+        // Realignments that add up past this are not following a real timing
+        // step (and each ms earlier is a ms of mic latency): start over from
+        // the timestamps instead.
+        ShiftReference(-referenceBias_);
+        emit_(Fmt("aec_realign_limited bias_ms=%.1f", static_cast<double>(referenceBias_ + w.shiftSamples) *
+                                                          1000.0 / kProcessRate));
+        referenceBias_ = 0;
+        RequestReset("echo_degraded");
+      } else if (w.kind == EchoWatchdog::Decision::kRealign) {
         referenceBias_ += w.shiftSamples;
         ShiftReference(w.shiftSamples);
         RequestReset("echo_realigned");
