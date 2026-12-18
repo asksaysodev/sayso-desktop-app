@@ -130,19 +130,39 @@ export default function CoachWindowMain({ fromPrompt = false }: Props) {
     }, [isZipCodeValid]);
 
     // The window is wider than the bar before and after a call: on macOS, main lets
-    // clicks on the transparent part through to the app behind (coach-window:over-ui).
-    // Sent only when it changes. Over the bar or a panel under it counts as UI.
+    // clicks on the transparent part through to the app behind, checking the cursor
+    // against where the UI is (coach-window:ui-rects). Reported whenever that
+    // changes: a size change (each frame of the bar's grow and shrink too) or a
+    // panel coming or going. Sent only when different.
     useEffect(() => {
-        let overUi: boolean | null = null;
-        const handleMove = (event: MouseEvent) => {
-            const target = event.target as Element | null;
-            const next = !!target?.closest?.('.coach-window > :not(.coach-width-probe)');
-            if (next === overUi) return;
-            overUi = next;
-            window.electron?.ipcRenderer?.send('coach-window:over-ui', next);
+        const container = containerRef.current;
+        if (!container) return;
+        let lastSent = '';
+        const report = () => {
+            const rects = Array.from(container.children)
+                .filter(el => !el.classList.contains('coach-width-probe'))
+                .map(el => el.getBoundingClientRect())
+                .filter(r => r.width > 0 && r.height > 0)
+                .map(r => ({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }));
+            const key = JSON.stringify(rects);
+            if (key === lastSent) return;
+            lastSent = key;
+            window.electron?.ipcRenderer?.send('coach-window:ui-rects', rects);
         };
-        document.addEventListener('mousemove', handleMove);
-        return () => document.removeEventListener('mousemove', handleMove);
+        const sizes = new ResizeObserver(report);
+        const watch = () => {
+            sizes.disconnect();
+            sizes.observe(container);
+            Array.from(container.children).forEach(el => sizes.observe(el));
+            report();
+        };
+        const panels = new MutationObserver(watch);
+        panels.observe(container, { childList: true });
+        watch();
+        return () => {
+            sizes.disconnect();
+            panels.disconnect();
+        };
     }, []);
 
     // Fetch the absolute bottom of the work area from the main process so we can

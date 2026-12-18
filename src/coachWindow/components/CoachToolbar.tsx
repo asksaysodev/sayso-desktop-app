@@ -102,7 +102,13 @@ export default function CoachToolbar({
     useEffect(() => {
         const was = previousMode.current;
         previousMode.current = mode;
-        if (mode !== 'idle' || was === 'idle') return;
+        // Leaving idle inside the guard (a new call right away) cancels its timer
+        // below: clear it here, or Stop stays dimmed for the whole call
+        if (mode !== 'idle') {
+            setCloseGuard(false);
+            return;
+        }
+        if (was === 'idle') return;
         setCloseGuard(true);
         const timer = setTimeout(() => setCloseGuard(false), CLOSE_GUARD_MS);
         return () => clearTimeout(timer);

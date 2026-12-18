@@ -101,7 +101,7 @@ not a target.
 | `get-coach-window-state` | send | |
 | `get-coach-window-open-state` | invoke | |
 | `resize-coach-window` | send | |
-| `coach-window:over-ui` | send | `boolean`: the pointer is over the bar or a panel under it, sent when it changes. macOS only: turns the coach window's click-through off / on, so clicks on its transparent part (it stays at the in-call width, wider than the idle bar, SAYSO-811) reach the app behind. Ignored on Windows, for the reason at `call-prompt:hover`. |
+| `coach-window:ui-rects` | send | `{x, y, width, height}[]` in page coordinates: where the bar and the panels under it are, sent when that changes. macOS only: main checks the cursor against them every 33 ms and turns the coach window's click-through off over them and on elsewhere, so clicks on its transparent part (it stays at the in-call width, wider than the idle bar, SAYSO-811) reach the app behind. Main does the check rather than the page, because the bar is a drag area and a drag area hides the pointer from the page. Ignored on Windows, for the reason at `call-prompt:hover` (SAYSO-813). |
 | `get-coach-work-area-bottom` | invoke | |
 | `get-window-position` / `set-window-position` | invoke / send | |
 | `open-app-settings-window` | send | |

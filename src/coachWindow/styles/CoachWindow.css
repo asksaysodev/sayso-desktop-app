@@ -9,9 +9,9 @@ button {
     height: 100%;
     background: transparent;
     /* Not a drag area: the window is wider than the bar before and after a call,
-       and a drag area hides the pointer from the page, so the transparent part
-       could never turn click-through on (coach-window:over-ui). The bar is the
-       drag area instead (.main-container). SAYSO-811 */
+       and on macOS clicks on the transparent part go through to the app behind
+       (coach-window:ui-rects); dragging by it would contradict that. The bar is
+       the drag area instead (.main-container). SAYSO-811 */
     -webkit-app-region: no-drag;
     backdrop-filter: none;
     border: none;
