@@ -6,6 +6,10 @@ const EventEmitter = require('events');
 const { getWebSocketUrl, CONNECTION_CONFIG, STREAMING_ENDPOINTS } = require('./streamingConfig');
 const { reportStreamingError, streamingErrorCode } = require('./streamingSentry');
 
+// Rises with every socket this app opens, across clients and reconnects: a session never
+// outlives the process, so a higher number is always the newer attempt.
+let lastDial = 0;
+
 /**
  * WebSocketClient - Manages WebSocket connection for audio streaming
  * 
@@ -125,8 +129,6 @@ class WebSocketClient extends EventEmitter {
       url.searchParams.set('token', this.token);
       url.searchParams.set('sessionId', this.sessionId);
 
-      const wsUrl = url.toString();
-
       let timeout = null;
       let secondDial = null;
       const stopWaiting = () => {
@@ -136,7 +138,10 @@ class WebSocketClient extends EventEmitter {
       };
 
       const dial = () => {
-        const ws = new WebSocket(wsUrl);
+        // Numbers every socket, so the server can tell a stalled attempt that reaches it late
+        // from the one that is streaming and keep the newer (SAYSO-788).
+        url.searchParams.set('dial', String(++lastDial));
+        const ws = new WebSocket(url.toString());
         this.dials++;
         this._dialing.add(ws);
 

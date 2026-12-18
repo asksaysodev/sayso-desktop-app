@@ -111,6 +111,14 @@ class AudioStreamer {
       throw new Error('[AudioStreamer] Token is required to start streaming');
     }
 
+    // Stopped before it ever connected, e.g. sign-in expired while the server created the
+    // session. Connecting now would report a start whose audio is all dropped.
+    if (this._stopped) {
+      const error = new Error('[AudioStreamer] Stopped before it started');
+      error.code = 'WS_DISCONNECTED';
+      throw error;
+    }
+
     this.token = token;
     this.sessionId = sessionId;
 

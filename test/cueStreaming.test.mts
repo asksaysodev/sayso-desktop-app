@@ -30,6 +30,8 @@ const CHUNK_SAMPLES = 1600; // 100 ms, sent as one chunk
 let handshakesMs: Record<Speaker, number[]>;
 let received: Record<Speaker, number[]>;
 let dials: Record<Speaker, number>;
+/** The `dial` number each handshake carried, in the order they arrived. */
+let dialNumbers: Record<Speaker, number[]>;
 
 const sockets = new WebSocketServer({ noServer: true });
 const server = createServer();
@@ -38,6 +40,7 @@ server.on('upgrade', async (request, socket, head) => {
   socket.on('error', () => {});
   const speaker = speakerOf(request);
   dials[speaker] += 1;
+  dialNumbers[speaker].push(Number(new URL(request.url!, 'http://x').searchParams.get('dial')));
   await sleep(handshakesMs[speaker].shift() ?? 0);
   if (socket.destroyed) return;
   sockets.handleUpgrade(request, socket, head, (ws: any) => {
@@ -52,6 +55,7 @@ beforeEach(() => {
   handshakesMs = { user: [], prospect: [] };
   received = { user: [], prospect: [] };
   dials = { user: 0, prospect: 0 };
+  dialNumbers = { user: [], prospect: [] };
   CONNECTION_CONFIG.secondDialAfter = 2000;
 });
 
@@ -97,6 +101,8 @@ test('a stalled connection: the second one starts the session, and only one per 
   await sleep(450); // past the stalled handshake
 
   assert.deepEqual(dials, { user: 2, prospect: 1 });
+  // The server keeps the higher number, so the stalled first attempt can't take its place.
+  assert.ok(dialNumbers.user[1] > dialNumbers.user[0], `dial numbers ${dialNumbers.user}`);
   assert.deepEqual(attempts, [2]);
   assert.equal(openSockets(), 2);
   assert.deepEqual(received.user, range(1, 5));
@@ -117,6 +123,17 @@ test('Stop while connecting: nothing is ever sent, and no connection is left', a
 
   assert.deepEqual(received, { user: [], prospect: [] });
   assert.equal(openSockets(), 0);
+});
+
+test('a start after Stop is refused: no connection is opened', async () => {
+  const streamer = new AudioStreamer();
+  record(streamer, 1, 5);
+  await streamer.stop(false); // e.g. sign-in expired while the server created the session
+  await assert.rejects(streamer.start('token', 'session'), { code: 'WS_DISCONNECTED' });
+  await sleep(50);
+
+  assert.deepEqual(dials, { user: 0, prospect: 0 });
+  assert.equal(streamer.isStreaming, false);
 });
 
 test('held audio stays within its limit, keeps the newest and says how much it dropped', () => {
