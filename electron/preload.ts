@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, app } from 'electron';
 import type { Event } from 'electron';
-import { CueParams } from './globals';
+import type { CueConnectRequest, CueStartFailedReport, CueStartRequestTiming } from './shared/cueStartTiming';
 
 try {
   if (document.documentElement) {
@@ -48,7 +48,9 @@ try {
 
     // Cue API (handles 2 audio websockets + insights websocket)
     cue: {
-      start: (params: CueParams) => ipcRenderer.invoke('start-cue', params),
+      record: (request: CueStartRequestTiming) => ipcRenderer.invoke('record-cue', request),
+      start: (request: CueConnectRequest) => ipcRenderer.invoke('start-cue', request),
+      startFailed: (report: CueStartFailedReport) => ipcRenderer.invoke('cue-start-failed', report),
       stop: () => ipcRenderer.invoke('stop-cue'),
       // Listen for Cue status updates
       onStatus: (callback: (data: any) => void) => {

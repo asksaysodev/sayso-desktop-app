@@ -5,6 +5,7 @@
 
 import { UpdateState } from './update';
 import { PermissionsCheckResult } from './permissions';
+import type { CueConnectRequest, CueStartFailedReport, CueStartRequestTiming } from '../../electron/shared/cueStartTiming';
 
 export interface ElectronIpcRenderer {
   invoke: <T = unknown>(channel: string, ...args: unknown[]) => Promise<T>;
@@ -13,12 +14,6 @@ export interface ElectronIpcRenderer {
   removeAllListeners: (channel: string) => void;
   // No off(): preload's `on` registers an internal wrapper, so it could never
   // match the caller's callback. Use the disposer `on` returns. SAYSO-338.
-}
-
-export interface CueParams {
-  sessionId: string;
-  token: string;
-  timing?: import('../../electron/shared/cueStartTiming').CueStartRequestTiming;
 }
 
 export interface CueStatusData {
@@ -58,7 +53,9 @@ export interface CueSmartCaptureItem {
 }
 
 export interface CueAPI {
-  start: (params: CueParams) => Promise<CueResult>;
+  record: (request: CueStartRequestTiming) => Promise<void>;
+  start: (request: CueConnectRequest) => Promise<CueResult>;
+  startFailed: (report: CueStartFailedReport) => Promise<void>;
   stop: () => Promise<boolean>;
   onStatus: (callback: (data: CueStatusData) => void) => () => void;
   onInsight: (callback: (data: CueInsightData) => void) => () => void;

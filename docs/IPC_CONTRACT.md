@@ -38,8 +38,10 @@ not a target.
 
 | Channel | Kind | Notes |
 |---|---|---|
-| `start-cue` | invoke | Starts prospect (system-audio) + user (mic) streaming. All native capture goes through the provider; Windows impl = the WASAPI native module. |
-| `cue-start-failed` | send | A start that failed before `start-cue` (creating the session, or no token), so main can log its timing like any other start (SAYSO-789). Starts that reach `start-cue` carry the same numbers in its `timing` field. |
+| `record-cue` | invoke | The press of Start (SAYSO-788). Starts recording prospect (system-audio) + user (mic) and keeps the audio in memory, at most 2 minutes per speaker; nothing is sent yet. All native capture goes through the provider; Windows impl = the WASAPI native module. Returns right away: a capture failure, missing permissions included, comes back from `start-cue`. The renderer makes the `startId` that ties the next channels to this start. |
+| `start-cue` | invoke | The server has created the session: opens both audio sockets, sends what was recorded so far, then streams. Answers `cue_start_cancelled` if that start was stopped or replaced meanwhile. |
+| `cue-start-failed` | invoke | A start that failed before `start-cue` (creating the session, or no token): stops recording, discards the audio and logs the start's timing (SAYSO-789). |
+| `cue-start-settled` | send | The renderer has nothing left to do for that start. A coach window closed mid-start is only hidden until this arrives (10 s at most), so its renderer can close the session on the server. |
 | `stop-cue` | invoke | Tears down both streams + native capture via the provider. |
 
 ### Permissions — **platform-dispatched** (`electron/permissions/permissionsManager.ts` → `IPermissionsProvider`)
@@ -215,6 +217,7 @@ call site.
 | `cue-smart-capture` | Smart-capture items. |
 | `cue-error` | Stream error. |
 | `cue-auto-stop` | Server-driven auto-stop. |
+| `cue-cancel-start` | The coach window was closed mid-start: the renderer cancels the start and closes its session (SAYSO-788). |
 | `cue-low-user-audio` | Mic-silence warning. |
 | `cue-mic-recovery-failed` | Mid-session mic route recovery exhausted its ~30s backoff (SAYSO-353) — mic audio is lost and the native side has stopped actively retrying, but it is not truly terminal: a later device-change notification can still recover it (see `cue-mic-recovery-succeeded`). The banner tells the user to Reset since that's the reliable fix, not because recovery is provably impossible. |
 | `cue-mic-recovery-succeeded` | Native mic route recovery succeeded after a prior `cue-mic-recovery-failed` was already shown (SAYSO-353) — clears that banner. |

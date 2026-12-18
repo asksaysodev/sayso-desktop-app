@@ -37,12 +37,9 @@ const WINDOW_HEIGHT_SIZES = {
 interface Props {
     /** Just turned from the prompt (SAYSO-566): the pill grows from the prompt's width. */
     fromPrompt?: boolean;
-    /** Mounted behind the prompt while a start from it runs: listening, but not
-        shown and not sizing the window (the prompt keeps its width). */
-    hidden?: boolean;
 }
 
-export default function CoachWindowMain({ fromPrompt = false, hidden = false }: Props) {
+export default function CoachWindowMain({ fromPrompt = false }: Props) {
     //REFS
     const containerRef = useRef<HTMLDivElement | null>(null);
     const mainContainerRef = useRef<HTMLDivElement | null>(null);
@@ -265,7 +262,6 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
 
         // force: skip the throttle, for the last size after a width transition
         const updateWindowSize = (force = false) => {
-            if (hidden) return;
             if (containerRef.current && window.electronAPI && (force || !isResizing)) {
                 isResizing = true;
                 const windowWidth = getWidthByCurrentState();
@@ -332,7 +328,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
             resizeObserver.disconnect();
             mainContainer?.removeEventListener('transitionend', handleWidthTransitionEnd);
         };
-    }, [hidden, currentInsight, leadType, insightsQueue, isCoachActive, coachFeature, isInsightsLayoutOpen, coachWindowError, isReconnecting, showSessionAutoStopped, currentfs, lpmamaTooltipHeight, isZipCodeValid, isZipDropdownOpen, isPulseEnabled, allResults, pulseError, isPulsePending, updateInsightsMaxListHeight]);
+    }, [currentInsight, leadType, insightsQueue, isCoachActive, coachFeature, isInsightsLayoutOpen, coachWindowError, isReconnecting, showSessionAutoStopped, currentfs, lpmamaTooltipHeight, isZipCodeValid, isZipDropdownOpen, isPulseEnabled, allResults, pulseError, isPulsePending, updateInsightsMaxListHeight]);
 
     /**
      * Handling auto opening of insights layout and unseen insights count for the notification dot
@@ -457,9 +453,8 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
      * socket that died mid-session was silent (SAYSO-346).
      *
      * Scoped to a live session on purpose. A socket failure *at start* rejects
-     * audioStreamer.start() as well, so cue_handleStartCue already surfaces it — without
-     * the isCoachActive gate the same failure would arrive twice, and the second one
-     * would land after the store had reset.
+     * audioStreamer.start() as well, so the start itself already surfaces it — without
+     * the isCoachStarting check the same failure would arrive twice.
      *
      * The every-attempt firing is why `notified` exists: websocketClient re-emits on each
      * reconnect, and the closure resets per session because this effect re-subscribes
@@ -471,7 +466,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
 
         let notified = false;
         const unsubscribe = window.electron.cue.onError(() => {
-            if (notified) return;
+            if (notified || useCoachWindowStore.getState().isCoachStarting) return;
             notified = true;
             // The only producer is a WebSocket failure, so the reason is always
             // connectivity — and the raw payload is an ENOTFOUND-class string that
@@ -483,6 +478,14 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
             unsubscribe();
         };
     }, [isCoachActive, coachFeature]);
+
+    // Main hid this window because it was closed mid-start, and closes it once the start settles
+    useEffect(() => {
+        return window.electron?.ipcRenderer?.on('cue-cancel-start', () => {
+            const { isCoachStarting, cue_handleStopCue } = useCoachWindowStore.getState();
+            if (isCoachStarting) cue_handleStopCue().catch(reportCoachError);
+        });
+    }, []);
 
     useEffect(() => {
         if (!window.electron?.cue?.onAutoStop) {
@@ -549,8 +552,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
     }, [isResettingCueSession]);
 
     useEffect(() => {
-        // Waits until shown: the grow is what the user sees when it takes over
-        if (!isGrowingFromPrompt || hidden) return;
+        if (!isGrowingFromPrompt) return;
         // Two frames: the prompt width has to be painted before it can transition
         let second = 0;
         const first = requestAnimationFrame(() => {
@@ -560,7 +562,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
             cancelAnimationFrame(first);
             cancelAnimationFrame(second);
         };
-    }, [isGrowingFromPrompt, hidden]);
+    }, [isGrowingFromPrompt]);
     
     useEffect(() => {
         if (!sessionData) {
@@ -570,7 +572,7 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
     }, [sessionData])
     
     return (
-        <div className="coach-window" ref={containerRef} style={hidden ? { display: 'none' } : undefined}>
+        <div className="coach-window" ref={containerRef}>
             <div
                 className={`main-container${isCoachActive ? ' active' : ''} coach-width-probe`}
                 ref={widthProbeRef}

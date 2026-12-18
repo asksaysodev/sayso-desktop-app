@@ -37,7 +37,10 @@ class WebSocketClient extends EventEmitter {
     this.sessionId = options.sessionId || null;
     
     // Connection state
-    this.ws = null;
+    this.ws = null; // the open socket; attempts still opening are in _dialing
+    this._dialing = new Set();
+    /** Sockets the current or last connection attempt needed: 2 when the first one stalled. */
+    this.dials = 0;
     this.state = 'disconnected'; // 'disconnected' | 'connecting' | 'connected' | 'error'
     this.reconnectAttempts = 0;
     this.reconnectTimer = null;
@@ -104,48 +107,45 @@ class WebSocketClient extends EventEmitter {
   }
 
   /**
-   * Internal connection method
+   * One connection attempt. If it hasn't opened after `secondDialAfter`, dials a
+   * second socket and keeps whichever opens first: on some networks a new
+   * connection stalls for many seconds while the next one opens right away
+   * (SAYSO-788). The other socket is closed, so only one ever carries audio.
    * @private
    */
   _connect() {
     return new Promise((resolve, reject) => {
       this.state = 'connecting';
       this.reconnectAttempts++;
-      
+      this.dials = 0;
+
       // Build WebSocket URL with query params
       const baseUrl = getWebSocketUrl(this.endpoint);
       const url = new URL(baseUrl);
       url.searchParams.set('token', this.token);
       url.searchParams.set('sessionId', this.sessionId);
-      
-      const wsUrl = url.toString();
-      
-      try {
-        this.ws = new WebSocket(wsUrl);
-        
-        // Connection timeout
-        const timeout = setTimeout(() => {
-          this._abortPendingConnect = null;
-          if (this.state === 'connecting') {
-            console.error(`⏱️ [WebSocketClient:${this.speaker}] Connection timeout`);
-            this._closeSocket();
-            const timeoutError = new Error('Connection timeout');
-            timeoutError.code = 'ETIMEDOUT';
-            this.lastError = timeoutError;
-            this._handleDisconnect();
-            reject(timeoutError);
-          }
-        }, CONNECTION_CONFIG.timeout);
 
-        this._abortPendingConnect = (error) => {
-          clearTimeout(timeout);
-          reject(error);
-        };
-        
+      const wsUrl = url.toString();
+
+      let timeout = null;
+      let secondDial = null;
+      const stopWaiting = () => {
+        clearTimeout(timeout);
+        clearTimeout(secondDial);
+        this._abortPendingConnect = null;
+      };
+
+      const dial = () => {
+        const ws = new WebSocket(wsUrl);
+        this.dials++;
+        this._dialing.add(ws);
+
         // Connection opened
-        this.ws.on('open', () => {
-          clearTimeout(timeout);
-          this._abortPendingConnect = null;
+        ws.on('open', () => {
+          stopWaiting();
+          this._dialing.delete(ws);
+          this._closeSocket(); // the other attempt, if there is one
+          this.ws = ws;
           this.state = 'connected';
           this.reconnectAttempts = 0;
           this.lastError = null;
@@ -153,9 +153,9 @@ class WebSocketClient extends EventEmitter {
           this.emit('connected');
           resolve();
         });
-        
+
         // Message received (for future use - transcripts, etc.)
-        this.ws.on('message', (data) => {
+        ws.on('message', (data) => {
           // Backend might send JSON messages (transcripts, errors, etc.)
           try {
             const message = JSON.parse(data.toString());
@@ -166,11 +166,16 @@ class WebSocketClient extends EventEmitter {
             this.emit('message', data);
           }
         });
-        
+
         // Connection error
-        this.ws.on('error', (error) => {
-          clearTimeout(timeout);
-          this._abortPendingConnect = null;
+        ws.on('error', (error) => {
+          if (this._dialing.has(ws) && this._dialing.size > 1) {
+            console.warn(`⚠️ [WebSocketClient:${this.speaker}] One of two connection attempts failed:`, error.message);
+            this._dialing.delete(ws);
+            this._discard(ws);
+            return; // the other one is still trying
+          }
+          stopWaiting();
           console.error(`❌ [WebSocketClient:${this.speaker}] WebSocket error:`, error.message);
           this.lastError = error;
           this.state = 'error';
@@ -192,14 +197,42 @@ class WebSocketClient extends EventEmitter {
         });
         
         // Connection closed
-        this.ws.on('close', (code, reason) => {
-          clearTimeout(timeout);
-          this._abortPendingConnect = null;
+        ws.on('close', (code, reason) => {
+          stopWaiting();
+          this._dialing.delete(ws);
           this._handleDisconnect(code);
         });
-        
+      };
+
+      try {
+        dial();
+
+        // Connection timeout
+        timeout = setTimeout(() => {
+          if (this.state === 'connecting') {
+            stopWaiting();
+            console.error(`⏱️ [WebSocketClient:${this.speaker}] Connection timeout`);
+            this._closeSocket();
+            const timeoutError = new Error('Connection timeout');
+            timeoutError.code = 'ETIMEDOUT';
+            this.lastError = timeoutError;
+            this._handleDisconnect();
+            reject(timeoutError);
+          }
+        }, CONNECTION_CONFIG.timeout);
+
+        secondDial = setTimeout(() => {
+          console.warn(`⚠️ [WebSocketClient:${this.speaker}] Not connected after ${CONNECTION_CONFIG.secondDialAfter}ms, trying a second connection`);
+          dial();
+        }, CONNECTION_CONFIG.secondDialAfter);
+
+        this._abortPendingConnect = (error) => {
+          stopWaiting();
+          reject(error);
+        };
+
       } catch (error) {
-        clearTimeout(timeout);
+        stopWaiting();
         console.error(`❌ [WebSocketClient:${this.speaker}] Failed to create WebSocket:`, error);
         this.lastError = error;
         this.state = 'error';
@@ -343,20 +376,28 @@ class WebSocketClient extends EventEmitter {
   }
 
   /**
-   * Detach and close the current socket. Closing one that is still CONNECTING
-   * makes `ws` abort the handshake and emit 'error' on the next tick; with every
-   * listener removed that becomes an uncaught exception (SAYSO-414), so a no-op
-   * handler has to stay attached.
+   * Detach and close the current socket and any still opening.
    * @private
    */
   _closeSocket() {
-    if (!this.ws) {
-      return;
+    for (const ws of this._dialing) this._discard(ws);
+    this._dialing.clear();
+    if (this.ws) {
+      this._discard(this.ws);
+      this.ws = null;
     }
-    this.ws.removeAllListeners();
-    this.ws.on('error', () => {});
-    this.ws.close();
-    this.ws = null;
+  }
+
+  /**
+   * Closing a socket that is still CONNECTING makes `ws` abort the handshake and
+   * emit 'error' on the next tick; with every listener removed that becomes an
+   * uncaught exception (SAYSO-414), so a no-op handler has to stay attached.
+   * @private
+   */
+  _discard(ws) {
+    ws.removeAllListeners();
+    ws.on('error', () => {});
+    ws.close();
   }
 
   /**

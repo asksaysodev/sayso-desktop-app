@@ -17,21 +17,16 @@ interface Props {
 export default function CoachButtons({ onRequestStop, onRequestReset }: Props) {
     const isCoachLoading = useCoachWindowStore(state => state.isCoachLoading);
     const isCoachActive = useCoachWindowStore(state => state.isCoachActive);
-    const isCoachStarting = useCoachWindowStore(state => state.isCoachStarting);
     const coachFeature = useCoachWindowStore(state => state.coachFeature);
-    const leadType = useCoachWindowStore(state => state.cue.leadType);
     const setLeadType = useCoachWindowStore(state => state.setLeadType);
 
     const cue_handleStartCue = useCoachWindowStore(state => state.cue_handleStartCue);
     const cue_handleStopCue = useCoachWindowStore(state => state.cue_handleStopCue);
 
     const { isReconnecting } = useNetworkState();
-    // The lead being started: swaps the buttons for "Starting conversation"
-    const startingLeadType = isCoachStarting && !isCoachActive ? leadType : null;
     // Stop turns isCoachActive off up front, so a stop in flight lands in the
-    // idle branch too: "Saving conversation" until it's done
-    const isStopping = isCoachLoading && !isCoachStarting && !isCoachActive;
-    const isBusy = !!startingLeadType || isStopping;
+    // idle branch: "Saving conversation" until it's done
+    const isStopping = isCoachLoading && !isCoachActive;
 
     const COACH_ACTIONS = {
         cue: {
@@ -48,10 +43,11 @@ export default function CoachButtons({ onRequestStop, onRequestReset }: Props) {
     // newLeadType: the Start button pressed while idle; absent for stop.
     const handleCoach = async (newLeadType?: LeadTypeEnum) => {
         try {
-            // Call-time read: the render-closure isCoachLoading can be stale under a fast
-            // double-click, letting two starts through (SAYSO-355). The subscribed value above
-            // still drives the spinner/disabled UI.
-            if (!coachFeature || useCoachWindowStore.getState().isCoachLoading) return;
+            // Call-time read: the render-closure values can be stale under a fast double-click,
+            // letting two starts through (SAYSO-355). The subscribed values above still drive
+            // the UI.
+            const now = useCoachWindowStore.getState();
+            if (!coachFeature || now.isCoachLoading || now.isCoachActive !== isCoachActive) return;
 
             const actions = COACH_ACTIONS[coachFeature];
             if (!actions) return;
@@ -93,9 +89,9 @@ export default function CoachButtons({ onRequestStop, onRequestReset }: Props) {
                             CoachWindowMain renders coachWindowError only when !isReconnecting,
                             and shows its own "No internet connection" banner instead.
                             One button per lead type (SAYSO-566): picking one is the start.
-                            While a session starts or stops, the buttons give way to a status
-                            line (copy, not a button) and fade back in when it's done. */}
-                        <div className={`lead-start${isBusy ? ' lead-start--busy' : ''}`}>
+                            While a session is saved, the buttons give way to a status line
+                            (copy, not a button) and fade back in when it's done. */}
+                        <div className={`lead-start${isStopping ? ' lead-start--busy' : ''}`}>
                             {LEAD_START_BUTTONS.map(({ leadType: type, label }) => (
                                 <button
                                     key={type}
@@ -106,12 +102,6 @@ export default function CoachButtons({ onRequestStop, onRequestReset }: Props) {
                                     {label}
                                 </button>
                             ))}
-                            <span
-                                className={`lead-start-status${startingLeadType ? ' lead-start-status--visible' : ''}`}
-                                aria-hidden={!startingLeadType}
-                            >
-                                Starting conversation
-                            </span>
                             <span
                                 className={`lead-start-status${isStopping ? ' lead-start-status--visible' : ''}`}
                                 aria-hidden={!isStopping}

@@ -19,6 +19,12 @@ export default function CoachActiveButtons({ coachFeature, handleCoach, onReques
 
     const disableButtons = isCoachLoading || isResettingCueSession;
 
+    // These take the place of the Start buttons right at the press, so the second click of a
+    // double-click on Start can land here (SAYSO-788)
+    const unlessDoubleClick = (action?: () => void) => (event: React.MouseEvent) => {
+        if (event.detail <= 1) action?.();
+    };
+
     return (
         <>
             {/* Reset + Stop are one group in the active toolbar's spacing (SAYSO-566) */}
@@ -26,7 +32,7 @@ export default function CoachActiveButtons({ coachFeature, handleCoach, onReques
             {coachFeature === 'cue' &&
                 <button
                 className={`coach-button reset ${isResettingCueSession ? 'loading' : ''}`}
-                onClick={onRequestReset}
+                onClick={unlessDoubleClick(onRequestReset)}
                 disabled={disableButtons}
                 >
                     {isResettingCueSession && (
@@ -37,7 +43,7 @@ export default function CoachActiveButtons({ coachFeature, handleCoach, onReques
             } 
             <button
                 className={`coach-button stop ${isCoachLoading ? 'loading' : ''}`}
-                onClick={handleCoach} 
+                onClick={unlessDoubleClick(handleCoach)}
                 disabled={disableButtons}
                 >
                 {isCoachLoading && (

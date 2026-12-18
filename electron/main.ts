@@ -3124,6 +3124,9 @@ function getCoachWindowUrl(mode?: 'prompt'): string {
     : `file://${path.join(__dirname, '../dist/coach-window.html')}${query}`;
 }
 
+/** Creating and then closing a session on the server takes 1-2 s. */
+const COACH_CLOSE_MAX_WAIT_MS = 10_000;
+
 // Makes `win` the coach window: a freshly created one, or the prompt window
 // once it's promoted.
 function adoptCoachWindow(coachWindow: BrowserWindowType): void {
@@ -3133,7 +3136,27 @@ function adoptCoachWindow(coachWindow: BrowserWindowType): void {
     coachWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   }
 
-  coachWindow.on('closed', async () => {
+  // Closed while a session starts: gone from the screen and from the rest of main right away, but
+  // destroyed only once its renderer has closed that session on the server (SAYSO-788).
+  let closedMidStart = false;
+  coachWindow.on('close', (event) => {
+    if (isAppQuitting || closedMidStart) return;
+    const settled = audioManager.whenCueStartsSettle(coachWindow.webContents, COACH_CLOSE_MAX_WAIT_MS);
+    if (!settled) return;
+
+    event.preventDefault();
+    closedMidStart = true;
+    coachWindow.hide();
+    coachWindow.webContents.send('cue-cancel-start');
+    onCoachGone();
+    void settled.then(() => { if (!coachWindow.isDestroyed()) coachWindow.destroy(); });
+  });
+
+  coachWindow.on('closed', () => {
+    if (!closedMidStart) void onCoachGone();
+  });
+
+  const onCoachGone = async () => {
     // Before the await below, so a coach reopened meanwhile keeps its own
     // opener and its own reference: only clear the reference if it's still
     // this window.
@@ -3154,7 +3177,7 @@ function adoptCoachWindow(coachWindow: BrowserWindowType): void {
     }
 
     updateTrayMenu();
-  });
+  };
 
   updateTrayMenu();
 }
