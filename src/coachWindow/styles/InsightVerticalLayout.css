@@ -205,25 +205,22 @@
         inset 0 0.5px 0 rgba(255, 255, 255, 0.04);
 }
 
-/* Make queue items progressively more subtle */
-.insights-vertical-layout-item--queue:nth-child(2) {
+/* Make queue items progressively more subtle, by age (how many arrived after
+   them) rather than by position, so it works at either end (SAYSO-812). */
+.insights-vertical-layout-item--queue[data-age="1"] {
     opacity: 0.68;
 }
 
-.insights-vertical-layout-item--queue:nth-child(3) {
+.insights-vertical-layout-item--queue[data-age="2"] {
     opacity: 0.58;
 }
 
-.insights-vertical-layout-item--queue:nth-child(4) {
+.insights-vertical-layout-item--queue[data-age="3"] {
     opacity: 0.48;
 }
 
-.insights-vertical-layout-item--queue:nth-child(5) {
+.insights-vertical-layout-item--queue[data-age="4"] {
     opacity: 0.38;
-}
-
-.insights-vertical-layout-item--queue:nth-child(6) {
-    opacity: 0.28;
 }
 
 /* Hover effect for queue items */
@@ -273,12 +270,67 @@
     letter-spacing: -0.01em;
 }
 
+/* Bottom row of the panel: LPMAMA (when Smart Capture is on) and the order
+   switch. The same height either way: an LPMAMA dot is 28px with its border. */
+.insights-footer {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 8px 4px 2px;
+    min-height: 28px;
+}
+
 .lpmama-row {
     display: flex;
     flex-direction: row;
     align-items: center;
     gap: 6px;
-    padding: 8px 4px 2px;
+}
+
+.insight-order-switch {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: rgba(255, 255, 255, 0.6);
+    font-size: var(--cw-fs-lpmama);
+    font-weight: 500;
+}
+
+.insight-order-switch__track {
+    display: flex;
+    padding: 2px;
+    border-radius: 13px;
+    background: #31455D;
+}
+
+.insight-order-switch__option {
+    width: 28px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.6);
+    cursor: pointer;
+    transition: background-color 200ms ease, color 200ms ease;
+}
+
+.insight-order-switch__option:hover {
+    color: #fff;
+}
+
+.insight-order-switch__option[aria-pressed="true"] {
+    background: #5B7290;
+    color: #fff;
+}
+
+.insight-order-switch__option:focus-visible {
+    outline: 2px solid rgba(160, 200, 255, 0.9);
+    outline-offset: 1px;
 }
 
 /* Per-field colors via CSS custom property (set on wrapper so tooltip can inherit) */

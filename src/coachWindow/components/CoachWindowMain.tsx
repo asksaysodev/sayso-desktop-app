@@ -33,6 +33,10 @@ const WINDOW_HEIGHT_SIZES = {
     BASE: 54,
 }
 
+// The Insights panel's bottom row (.insights-footer): always shown since SAYSO-812,
+// because it holds the order switch even when Smart Capture (LPMAMA) is off.
+const INSIGHTS_FOOTER_HEIGHT = 36;
+
 
 interface Props {
     /** Just turned from the prompt (SAYSO-566): the pill grows from the prompt's width. */
@@ -126,19 +130,19 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
         if (!listEl) return;
         const listTop = listEl.getBoundingClientRect().top;
         if (listTop <= 0) return; // not yet in viewport
-        // Reserve: lpmama row (36px) + container bottom padding (9px) + gap after container (6px)
-        const LPMAMA_RESERVE = isSmartCaptureEnabled ? 51 : 0;
+        // Reserve: footer row (36px) + container bottom padding (9px) + gap after container (6px)
+        const FOOTER_RESERVE = INSIGHTS_FOOTER_HEIGHT + 15;
         const BOTTOM_MARGIN = 20;
         // Use IPC-provided workAreaBottom (accurate). Falls back to screen.availHeight,
         // which is conservative by ~menuBarHeight but safe.
         const screenBottom = workAreaBottomRef.current ?? window.screen.availHeight;
-        const available = screenBottom - window.screenY - listTop - LPMAMA_RESERVE - BOTTOM_MARGIN;
+        const available = screenBottom - window.screenY - listTop - FOOTER_RESERVE - BOTTOM_MARGIN;
         const newMax = Math.max(150, Math.round(available));
         // Update the ref synchronously so getHeightByCurrentState() can use it immediately
         // in the same call stack, before React re-renders with the new state.
         insightsListMaxHeightRef.current = newMax;
         setInsightsListMaxHeight(prev => prev !== newMax ? newMax : prev);
-    }, [isInsightsLayoutOpen, isSmartCaptureEnabled]);
+    }, [isInsightsLayoutOpen]);
     
     // By the time this fires the credentials are already gone, so POST /cue/session/stop
     // could only 401 — persisting the session is main's job now, before it tears auth
@@ -238,11 +242,10 @@ export default function CoachWindowMain({ fromPrompt = false, hidden = false }: 
                     // Compute height mathematically using scrollHeight (natural size ignoring
                     // max-height) capped by the ref, which is set synchronously by
                     // updateInsightsMaxListHeight before this function is called.
-                    const LPMAMA_HEIGHT = isSmartCaptureEnabled ? 36 : 0;
                     const naturalH = listEl.scrollHeight;
                     const maxH = insightsListMaxHeightRef.current;
                     const listH = maxH !== undefined ? Math.min(naturalH, maxH) : naturalH;
-                    height += (18 + listH + LPMAMA_HEIGHT) + 6 + lpmamaTooltipHeight;
+                    height += (18 + listH + INSIGHTS_FOOTER_HEIGHT) + 6 + lpmamaTooltipHeight;
                 } else {
                     height += insightsLayoutRef.current.offsetHeight + 6 + lpmamaTooltipHeight;
                 }
