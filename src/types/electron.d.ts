@@ -63,6 +63,8 @@ export interface CueAPI {
   onAutoStop: (callback: (data: unknown) => void) => () => void;
   onSessionExpired: (callback: (data: unknown) => void) => () => void;
   onLowUserAudio: (callback: (data: CueLowUserAudioData) => void) => () => void;
+  /** Each side's voice level, 0 to 1, about 15 times a second while audio arrives (SAYSO-811). */
+  onAudioLevels: (callback: (levels: { user: number; prospect: number }) => void) => () => void;
   onMicRecoveryFailed: (callback: () => void) => () => void;
   onMicRecoverySucceeded: (callback: () => void) => () => void;
   onSmartCapture: (callback: (data: CueSmartCaptureItem[]) => void) => () => void;

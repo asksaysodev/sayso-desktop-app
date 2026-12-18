@@ -69,7 +69,9 @@ export interface CoachWindowStore {
     isCoachLoading: boolean;
     // Shown as active and already recording, but the session isn't up yet (SAYSO-788)
     isCoachStarting: boolean;
-    callDurationInSeconds: number;
+    // The session of the start or reset in progress (or done) exists on the server: the
+    // voice bars go from loading to ready here, before the audio sockets connect (SAYSO-811)
+    isCueSessionCreated: boolean;
     sessionData: SessionData | null;
     coachFeature: CoachFeature;
     error: CoachError | null;
@@ -81,8 +83,6 @@ export interface CoachWindowStore {
     setCoachFeature: (coachFeature: CoachFeature) => void;
     clearError: () => void;
     shared_resetCoach: () => void;
-    incrementCallDuration: () => void;
-    resetCallDuration: () => void;
 
     // ========== COACH WINDOW ACTIONS ========== //
     openCoachWindow: () => Promise<boolean>;

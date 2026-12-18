@@ -17,6 +17,7 @@ import { createCueStartTimer, cueStartErrorCode, cueStartNumbers, formatCueStart
 import { collectMicDiagnostics, installMicDiagnosticsListeners, type MicStartOrigin } from './micDiagnostics';
 import { createMicStarter, MIC_START_MAX_ATTEMPTS, type MicStartAttemptsResult } from './micStartRetry';
 import { createNewInputDetector } from './micStallIdle';
+import { VoiceLevelMeter } from './voiceLevels';
 import type { CueConnectRequest, CueStartFailedReport, CueStartRequestTiming } from '../shared/cueStartTiming';
 
 // recorder + audioStreamer are CommonJS modules. Require them LAZILY (not at
@@ -130,6 +131,36 @@ const CUE_SILENT_SESSION_MIN_AUDIO_MS = 60000;
 const CUE_SILENT_SESSION_MAX_PEAK_DB = -60;
 
 let cueLowAudioTimer: ReturnType<typeof setTimeout> | null = null;
+
+// ─── Voice levels for the widget's voice bars (SAYSO-811) ─────────────────────
+// About 15 updates a second: enough for the bars to follow speech, light on IPC.
+const CUE_VOICE_LEVELS_INTERVAL_MS = 66;
+const cueVoiceLevels = new VoiceLevelMeter();
+let cueVoiceLevelsTimer: ReturnType<typeof setInterval> | null = null;
+
+function startCueVoiceLevels() {
+  stopCueVoiceLevels();
+  cueVoiceLevelsTimer = setInterval(() => {
+    // Nothing arrived this tick: send nothing, so the widget's dots stop beating
+    const levels = cueVoiceLevels.take();
+    if (!levels) return;
+    try {
+      if (global.coachWindow && !global.coachWindow.isDestroyed()) {
+        global.coachWindow.webContents.send('cue-audio-levels', levels);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, CUE_VOICE_LEVELS_INTERVAL_MS);
+}
+
+function stopCueVoiceLevels() {
+  if (cueVoiceLevelsTimer) {
+    clearInterval(cueVoiceLevelsTimer);
+    cueVoiceLevelsTimer = null;
+  }
+  cueVoiceLevels.reset();
+}
 
 /** SAYSO-353: throttles Sentry.captureException for mic_route_recovery_failed to once per session
  *  — a persistently flapping device can otherwise fire it every ~30s for the rest of the call. The
@@ -628,7 +659,10 @@ function trackCueUserLevel(sessionId: string | null, buffer: Buffer, format: Aud
   cueCaptureStats.userAudioMs += level.durationMs;
 
   const gainDb = typeof format.gainDb === 'number' && isFinite(format.gainDb) ? format.gainDb : 0;
-  const rmsDb = toDb(Math.sqrt(level.sumSq / level.samples)) - gainDb;
+  const sentRmsDb = toDb(Math.sqrt(level.sumSq / level.samples));
+  // The bars show what is sent, gain included, like the stats above
+  cueVoiceLevels.note('user', sentRmsDb);
+  const rmsDb = sentRmsDb - gainDb;
   const now = Date.now();
   if (rmsDb >= CUE_MIC_SILENCE_FLOOR_DB) {
     const silentTotalMs = cueMicSilence.silentSinceMs !== null ? now - cueMicSilence.silentSinceMs : null;
@@ -723,6 +757,7 @@ function trackCueProspectLevel(buffer: Buffer, format: AudioFormat) {
   cueCaptureStats.prospectSumSq += level.sumSq;
   cueCaptureStats.prospectSamples += level.samples;
   const rmsDb = toDb(Math.sqrt(level.sumSq / level.samples));
+  cueVoiceLevels.note('prospect', rmsDb);
   if (rmsDb > cueMicSilence.lastProspectRmsDb) cueMicSilence.lastProspectRmsDb = rmsDb;
   if (rmsDb >= CUE_PROSPECT_SPEECH_DB) {
     cueMicSilence.lastProspectSpeechMs = Date.now();
@@ -1110,6 +1145,7 @@ let cueTeardown: Promise<void> = Promise.resolve();
  */
 function teardownCueStreamsAndNative({ streamer, start }: ReturnType<typeof releaseCue>): Promise<void> {
   if (start) reportCueStart(start, 'cancelled');
+  stopCueVoiceLevels();
   const teardown = cueTeardown.then(async () => {
     clearCueLowAudioTimer();
     clearCueMicStallWatchdog();
@@ -1332,6 +1368,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
     cueCaptureStats.sessionStartedAtMs = Date.now();
     cueMicSilence = emptyCueMicSilence();
     micRecoveryFailedReportedThisSession = false;
+    startCueVoiceLevels();
     startAecCall();
 
     // Set up audio capture callbacks (streaming only - no file saving)

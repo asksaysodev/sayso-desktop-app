@@ -218,6 +218,7 @@ call site.
 | `cue-error` | Stream error. |
 | `cue-auto-stop` | Server-driven auto-stop. |
 | `cue-cancel-start` | The coach window was closed mid-start: the renderer cancels the start and closes its session (SAYSO-788). |
+| `cue-audio-levels` | `{ user, prospect }`, each 0–1: the loudest block of each side in the last ~66 ms, for the widget's voice bars (SAYSO-811). Sent only for ticks in which audio arrived, so its absence means capture isn't delivering. |
 | `cue-low-user-audio` | Mic-silence warning. |
 | `cue-mic-recovery-failed` | Mid-session mic route recovery exhausted its ~30s backoff (SAYSO-353) — mic audio is lost and the native side has stopped actively retrying, but it is not truly terminal: a later device-change notification can still recover it (see `cue-mic-recovery-succeeded`). The banner tells the user to Reset since that's the reliable fix, not because recovery is provably impossible. |
 | `cue-mic-recovery-succeeded` | Native mic route recovery succeeded after a prior `cue-mic-recovery-failed` was already shown (SAYSO-353) — clears that banner. |

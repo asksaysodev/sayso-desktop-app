@@ -2,6 +2,10 @@ import type { BrowserWindow as BrowserWindowType } from 'electron';
 import { screen } from 'electron';
 import { WINDOW_CONFIG } from './windowConfig';
 import { IS_MAC, IS_WINDOWS } from './platform';
+import { anchoredCoachX } from './coachWindowAnchor';
+
+// Coach windows that have had their first sizing: from then on they keep their right edge (SAYSO-811)
+const sizedCoachWindows = new WeakSet<BrowserWindowType>();
 
 /**
  * What the tray menu popover is positioned against. `'cursor'` is a click on
@@ -210,7 +214,10 @@ class WindowManager {
     );
 
     try {
-      WindowManager.setWindowSize(coachWindow, validatedWidth, validatedHeight);
+      const bounds = coachWindow.getBounds();
+      const x = anchoredCoachX(bounds, validatedWidth, workArea, !sizedCoachWindows.has(coachWindow));
+      sizedCoachWindows.add(coachWindow);
+      coachWindow.setBounds({ x, y: bounds.y, width: validatedWidth, height: validatedHeight });
       return true;
     } catch (error) {
       console.error('WindowManager: Error resizing coach window:', error);

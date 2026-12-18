@@ -48,13 +48,20 @@ export default function usePulseMarketProperty(zipCodeValue: string, sessionId: 
             setPulseError(null);
             return;
         }
+        // Maps shows from the Start press (SAYSO-811), before the session exists: a ZIP
+        // typed that early waits for it, shown as loading
+        if (!sessionId) {
+            setAllResults(null);
+            setPulseError(null);
+            return;
+        }
         mutate();
-    }, [zipCodeValue, mutate]);
+    }, [zipCodeValue, sessionId, mutate]);
 
     return {
         allResults,
         pulseError,
-        isPending,
+        isPending: isPending || (zipCodeValue.length === 5 && !sessionId && !cacheRef.current.has(zipCodeValue)),
         retry: mutate,
     };
 }
