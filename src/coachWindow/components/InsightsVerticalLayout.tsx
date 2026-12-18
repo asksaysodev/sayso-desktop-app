@@ -72,14 +72,19 @@ const InsightsVerticalLayout = forwardRef<HTMLDivElement, Props>(({ onLpmamaTool
         setInsightOrder(next);
     };
 
-    // After a flip, each insight slides from where it was instead of jumping,
-    // so the agent can follow the one they were reading.
+    // When the order flips: put the list on the newest first (the bottom end, or
+    // back to the top), then slide each insight from where it was instead of
+    // jumping, so the agent can follow the one they were reading. Measuring only
+    // after the scroll is set keeps the slide's start where the insight really was.
     useLayoutEffect(() => {
         const before = positionsBeforeFlipRef.current;
         positionsBeforeFlipRef.current = null;
-        if (!before || !listRef.current) return;
+        const list = listRef.current;
+        if (!list) return;
+        list.scrollTop = order === 'bottom' ? list.scrollHeight : 0;
+        if (!before) return;
         if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-        listRef.current.querySelectorAll<HTMLElement>('[data-insight-id]').forEach(el => {
+        list.querySelectorAll<HTMLElement>('[data-insight-id]').forEach(el => {
             const top = before.get(el.dataset.insightId!);
             if (top === undefined) return;
             const delta = top - el.getBoundingClientRect().top;
@@ -91,13 +96,14 @@ const InsightsVerticalLayout = forwardRef<HTMLDivElement, Props>(({ onLpmamaTool
         });
     }, [order]);
 
-    // Newest at the bottom: keep the list on the newest when one arrives, when the
-    // order flips, and when the list's room changes. Newest at the top keeps the
-    // behavior from before SAYSO-812.
+    // Newest at the bottom: keep the list on the newest when one arrives and when
+    // the list's room changes (a flip is handled above). Newest at the top keeps
+    // the behavior from before SAYSO-812.
     useLayoutEffect(() => {
         if (order !== 'bottom' || !listRef.current) return;
         listRef.current.scrollTop = listRef.current.scrollHeight;
-    }, [order, newestUnpinnedId, maxListHeight]);
+        // `order` is left out on purpose: a flip is the effect above.
+    }, [newestUnpinnedId, maxListHeight]);
 
     useEffect(() => {
         const currentInsights = new Map(allInsightsToDisplay.map(insight => [insight.id, insight]));
