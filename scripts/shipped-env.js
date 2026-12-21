@@ -12,12 +12,17 @@ const dotenv = require('dotenv');
 
 // Every env var the packaged main process reads. Add a name here when main.ts starts reading a
 // new one, and only if it is fine for it to be public.
-const SHIPPED_VARS = ['VITE_BACKEND_BASE_URL', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_ANON_KEY'];
+const SHIPPED_VARS = ['VITE_BACKEND_BASE_URL', 'VITE_SUPABASE_URL', 'VITE_SUPABASE_PUBLISHABLE_KEY'];
 
 const SHIPPED_ENV_FILES = ['.env', '.env.production', '.env.staging'];
 
 // Formats of the tokens that have leaked or could: GitHub (classic, fine-grained) and Sentry.
 const TOKEN_PATTERN = /\bgh[pousr]_[A-Za-z0-9]{36}|\bgithub_pat_[A-Za-z0-9_]{50}|\bsntry[su]_[A-Za-z0-9+/=_-]{40}/;
+
+// A legacy Supabase API key (anon or service_role): a JWT whose payload starts with {"iss":"supabase",
+// Supabase retires them, and an app that ships one can't sign in after the cutover (SAYSO-815).
+const LEGACY_SUPABASE_KEY_PATTERN = /\beyJ[A-Za-z0-9_-]+\.eyJpc3MiOiJzdXBhYmFzZSIs/;
+const PUBLISHABLE_KEY_PREFIX = 'sb_publishable_';
 
 /** Rewrites the file with only the SHIPPED_VARS. Comments go too: a commented-out token is still a token. */
 function filterShippedEnv(content) {
@@ -59,6 +64,10 @@ function findLeaks(resourcesDir) {
     const filtered = filterShippedEnv(content);
     if (filtered.dropped.length) leaks.push(`${file} contains ${filtered.dropped.join(', ')}`);
     else if (filtered.content !== content) leaks.push(`${file} was not written by shipped-env.js`);
+    const key = dotenv.parse(content).VITE_SUPABASE_PUBLISHABLE_KEY;
+    if (key !== undefined && !key.startsWith(PUBLISHABLE_KEY_PREFIX)) {
+      leaks.push(`${file}: VITE_SUPABASE_PUBLISHABLE_KEY is not an ${PUBLISHABLE_KEY_PREFIX} key`);
+    }
   }
 
   // asar is uncompressed, so this also reads every file packed in it, bundled JS included.
@@ -66,17 +75,42 @@ function findLeaks(resourcesDir) {
   for (const entry of fs.readdirSync(resourcesDir, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const file = path.join(entry.parentPath ?? entry.path, entry.name);
-    if (TOKEN_PATTERN.test(fs.readFileSync(file, 'latin1'))) {
+    const content = fs.readFileSync(file, 'latin1');
+    if (TOKEN_PATTERN.test(content)) {
       leaks.push(`a GitHub or Sentry token is inside ${path.relative(resourcesDir, file)}`);
+    }
+    if (LEGACY_SUPABASE_KEY_PATTERN.test(content)) {
+      leaks.push(`a legacy Supabase key is inside ${path.relative(resourcesDir, file)}`);
     }
   }
   return leaks;
 }
 
+/**
+ * SHIPPED_VARS that no packaged env file sets to a non-empty value (SAYSO-815). Files are taken
+ * together: a Mac build packs .env, .env.production and .env.staging, CI packs one. Never includes a value.
+ */
+function findMissingVars(resourcesDir) {
+  const asar = require('@electron/asar');
+  const asarPath = path.join(resourcesDir, 'app.asar');
+  const set = new Set();
+
+  for (const entry of asar.listPackage(asarPath)) {
+    const file = entry.replace(/^[\\/]/, '');
+    if (!path.basename(file).startsWith('.env') || /(^|[\\/])node_modules[\\/]/.test(file)) continue;
+    if (asar.statFile(asarPath, file).files) continue; // a folder
+    const vars = dotenv.parse(asar.extractFile(asarPath, file).toString('utf8'));
+    for (const name of SHIPPED_VARS) if (vars[name]) set.add(name);
+  }
+
+  const missing = SHIPPED_VARS.filter((name) => !set.has(name));
+  return missing.length ? [`no packaged env file sets ${missing.join(', ')}`] : [];
+}
+
 function throwOnLeaks(resourcesDir, label) {
-  const leaks = findLeaks(resourcesDir);
+  const leaks = [...findLeaks(resourcesDir), ...findMissingVars(resourcesDir)];
   if (leaks.length) {
-    throw new Error(`Refusing to ship credentials in ${label} (SAYSO-777):\n  - ${leaks.join('\n  - ')}`);
+    throw new Error(`Refusing to ship credentials in ${label} (SAYSO-777, SAYSO-815):\n  - ${leaks.join('\n  - ')}`);
   }
   console.log(`✅ No credentials in ${label}`);
 }
@@ -101,7 +135,7 @@ function assertZipHasNoLeaks(zipPath) {
   }
 }
 
-module.exports = { SHIPPED_VARS, filterShippedEnv, writeShippedEnvFiles, findLeaks, assertNoLeaks, assertZipHasNoLeaks };
+module.exports = { SHIPPED_VARS, filterShippedEnv, writeShippedEnvFiles, findLeaks, findMissingVars, assertNoLeaks, assertZipHasNoLeaks };
 
 // node scripts/shipped-env.js <app.zip>...
 if (require.main === module) {
