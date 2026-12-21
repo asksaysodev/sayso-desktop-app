@@ -8,7 +8,7 @@ import path from 'node:path';
 import asar from '@electron/asar';
 import shippedEnv from '../scripts/shipped-env.js';
 
-const { SHIPPED_VARS, filterShippedEnv, writeShippedEnvFiles, findLeaks } = shippedEnv;
+const { SHIPPED_VARS, filterShippedEnv, writeShippedEnvFiles, findLeaks, findMissingVars, assertNoLeaks } = shippedEnv;
 
 const ROOT = path.join(import.meta.dirname, '..');
 // Built at runtime so no token-shaped string sits in the repo.
@@ -46,6 +46,18 @@ const leaksIn = async (files: Record<string, string>, beside: Record<string, str
   });
   return leaks;
 };
+
+/** Packs `files` into <dir>/resources/app.asar and runs `run` with that layout's dir. */
+const withPackage = async (files: Record<string, string>, run: (dir: string, resources: string) => void) =>
+  inTempDir(async (dir) => {
+    for (const [name, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, 'app', name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'app', name), content);
+    }
+    const resources = path.join(dir, 'out', 'resources');
+    await asar.createPackageWithOptions(path.join(dir, 'app'), path.join(resources, 'app.asar'), { dot: true });
+    run(path.join(dir, 'out'), resources);
+  });
 
 test('only the allowlisted variables survive, comments included', () => {
   const { content, dropped } = filterShippedEnv(
@@ -114,6 +126,47 @@ test('the build guard finds a legacy Supabase key anywhere in the package', asyn
     [`a legacy Supabase key is inside ${path.join('app.asar.unpacked', 'debug.js')}`],
   );
 });
+
+// SAYSO-815: a CI secret that was not updated must not ship an app that can't sign in.
+test('the build guard reports a shipped variable no packaged env file sets', () =>
+  withPackage(
+    { 'electron/.env.production': "VITE_BACKEND_BASE_URL='https://api.test'\nVITE_SUPABASE_URL='https://db.test'\n" },
+    (_dir, resources) => assert.deepEqual(findMissingVars(resources), ['no packaged env file sets VITE_SUPABASE_PUBLISHABLE_KEY']),
+  ));
+
+test('variables split across packaged env files count as set', () =>
+  withPackage(
+    {
+      'electron/.env': "VITE_SUPABASE_URL='https://db.test'\nVITE_SUPABASE_PUBLISHABLE_KEY='sb_publishable_test'\n",
+      'electron/.env.staging': "VITE_BACKEND_BASE_URL='https://api.test'\n",
+    },
+    (_dir, resources) => assert.deepEqual(findMissingVars(resources), []),
+  ));
+
+test('an empty value counts as missing', () =>
+  withPackage(
+    { 'electron/.env': "VITE_BACKEND_BASE_URL='https://api.test'\nVITE_SUPABASE_URL='https://db.test'\nVITE_SUPABASE_PUBLISHABLE_KEY=''\n" },
+    (_dir, resources) => assert.deepEqual(findMissingVars(resources), ['no packaged env file sets VITE_SUPABASE_PUBLISHABLE_KEY']),
+  ));
+
+test('a package with no env files lists every variable, joined', () =>
+  withPackage({ 'main.js': '' }, (_dir, resources) =>
+    assert.deepEqual(findMissingVars(resources), [`no packaged env file sets ${SHIPPED_VARS.join(', ')}`])));
+
+test('afterPack throws on a missing variable, naming it and no value', () =>
+  withPackage(
+    { 'electron/.env': "VITE_BACKEND_BASE_URL='https://api.test'\nVITE_SUPABASE_URL='https://db.test'\nVITE_SUPABASE_ANON_KEY='old-secret-value'\n" },
+    (dir) => {
+      const fake = { appOutDir: dir, packager: { appInfo: { productFilename: 'Sayso' } }, electronPlatformName: 'win32' };
+      assert.throws(
+        () => assertNoLeaks(fake),
+        (error: Error) =>
+          error.message.includes('no packaged env file sets VITE_SUPABASE_PUBLISHABLE_KEY') &&
+          error.message.includes('VITE_SUPABASE_ANON_KEY') &&
+          !error.message.includes('old-secret-value'),
+      );
+    },
+  ));
 
 // A variable main.ts reads but the allowlist lacks would be missing only in packaged builds.
 test('every VITE_ variable the main process reads is shipped', () => {

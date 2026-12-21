@@ -321,7 +321,9 @@ Two rules for those secrets:
   `VITE_SUPABASE_PUBLISHABLE_KEY` (Dashboard → Settings → API Keys, one per
   Supabase project, so staging and production differ). The legacy
   `VITE_SUPABASE_ANON_KEY` is not shipped anymore, and the `afterPack` hook fails
-  the build if a legacy `eyJ…` Supabase key reaches the package (SAYSO-815).
+  the build if a legacy `eyJ…` Supabase key reaches the package, or if the
+  packaged env files together don't set every shipped variable (an `ENV_*`
+  secret that still lacks `VITE_SUPABASE_PUBLISHABLE_KEY`, SAYSO-815).
 - **Never put `GH_TOKEN` or `SENTRY_AUTH_TOKEN` in them.** The release upload uses
   the workflow's own token and the Sentry plugin reads its own environment
   variable. The workflow fails the run if it finds either line, and on both

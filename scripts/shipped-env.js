@@ -86,8 +86,29 @@ function findLeaks(resourcesDir) {
   return leaks;
 }
 
+/**
+ * SHIPPED_VARS that no packaged env file sets to a non-empty value (SAYSO-815). Files are taken
+ * together: a Mac build packs .env, .env.production and .env.staging, CI packs one. Never includes a value.
+ */
+function findMissingVars(resourcesDir) {
+  const asar = require('@electron/asar');
+  const asarPath = path.join(resourcesDir, 'app.asar');
+  const set = new Set();
+
+  for (const entry of asar.listPackage(asarPath)) {
+    const file = entry.replace(/^[\\/]/, '');
+    if (!path.basename(file).startsWith('.env') || /(^|[\\/])node_modules[\\/]/.test(file)) continue;
+    if (asar.statFile(asarPath, file).files) continue; // a folder
+    const vars = dotenv.parse(asar.extractFile(asarPath, file).toString('utf8'));
+    for (const name of SHIPPED_VARS) if (vars[name]) set.add(name);
+  }
+
+  const missing = SHIPPED_VARS.filter((name) => !set.has(name));
+  return missing.length ? [`no packaged env file sets ${missing.join(', ')}`] : [];
+}
+
 function throwOnLeaks(resourcesDir, label) {
-  const leaks = findLeaks(resourcesDir);
+  const leaks = [...findLeaks(resourcesDir), ...findMissingVars(resourcesDir)];
   if (leaks.length) {
     throw new Error(`Refusing to ship credentials in ${label} (SAYSO-777, SAYSO-815):\n  - ${leaks.join('\n  - ')}`);
   }
@@ -114,7 +135,7 @@ function assertZipHasNoLeaks(zipPath) {
   }
 }
 
-module.exports = { SHIPPED_VARS, filterShippedEnv, writeShippedEnvFiles, findLeaks, assertNoLeaks, assertZipHasNoLeaks };
+module.exports = { SHIPPED_VARS, filterShippedEnv, writeShippedEnvFiles, findLeaks, findMissingVars, assertNoLeaks, assertZipHasNoLeaks };
 
 // node scripts/shipped-env.js <app.zip>...
 if (require.main === module) {
