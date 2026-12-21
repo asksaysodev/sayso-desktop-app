@@ -114,8 +114,10 @@ export class AuthManager extends EventEmitter {
     return (process.env.VITE_SUPABASE_URL ?? '').replace(/\/$/, '');
   }
 
-  private get supabaseAnonKey(): string {
-    return process.env.VITE_SUPABASE_ANON_KEY ?? '';
+  // The sb_publishable_ key, sent only as the apikey header. Never fall back to the legacy
+  // VITE_SUPABASE_ANON_KEY: Supabase retires those keys (SAYSO-815).
+  private get supabasePublishableKey(): string {
+    return process.env.VITE_SUPABASE_PUBLISHABLE_KEY ?? '';
   }
 
   // ─── Public API ────────────────────────────────────────────────────────────
@@ -526,7 +528,7 @@ export class AuthManager extends EventEmitter {
   private async _post<T>(path: string, body: object, accessToken?: string): Promise<T> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'apikey': this.supabaseAnonKey,
+      'apikey': this.supabasePublishableKey,
     };
     if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`;
     return this._request<T>(path, { method: 'POST', headers, body: JSON.stringify(body) });
@@ -535,7 +537,7 @@ export class AuthManager extends EventEmitter {
   private async _get<T>(path: string, accessToken: string): Promise<T> {
     return this._request<T>(path, {
       headers: {
-        'apikey': this.supabaseAnonKey,
+        'apikey': this.supabasePublishableKey,
         'Authorization': `Bearer ${accessToken}`,
       },
     });

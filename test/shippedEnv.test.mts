@@ -14,7 +14,10 @@ const ROOT = path.join(import.meta.dirname, '..');
 // Built at runtime so no token-shaped string sits in the repo.
 const FAKE_GH_TOKEN = `ghp_${'a1'.repeat(18)}`;
 const FAKE_SENTRY_TOKEN = `sntryu_${'b2'.repeat(32)}`;
-const PUBLIC_ENV = "VITE_BACKEND_BASE_URL='https://api.test'\nVITE_SUPABASE_URL='https://db.test'\nVITE_SUPABASE_ANON_KEY='anon'\n";
+const PUBLIC_ENV = "VITE_BACKEND_BASE_URL='https://api.test'\nVITE_SUPABASE_URL='https://db.test'\nVITE_SUPABASE_PUBLISHABLE_KEY='sb_publishable_test'\n";
+// SAYSO-815: a legacy Supabase anon key, shaped like the real ones (header + {"iss":"supabase",...}).
+const b64url = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const LEGACY_ANON_KEY = `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({ iss: 'supabase', ref: 'test', role: 'anon' })}.signature`;
 
 const inTempDir = async (run: (dir: string) => void | Promise<void>) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shipped-env-'));
@@ -87,6 +90,29 @@ test('the build guard finds a token outside app.asar', async () => {
 test('the build guard rejects a .sentryclirc and a hand-copied env file', async () => {
   assert.deepEqual(await leaksIn({ '.sentryclirc': 'token=x' }), ['.sentryclirc is packaged']);
   assert.deepEqual(await leaksIn({ '.env': '# SOME_SECRET=abc' }), ['.env was not written by shipped-env.js']);
+});
+
+// SAYSO-815: Supabase retires the legacy keys, and an app that ships one can't sign in after the cutover.
+test('the legacy anon key variable is no longer shipped', async () => {
+  const legacy = `VITE_SUPABASE_ANON_KEY='${LEGACY_ANON_KEY}'\n`;
+  assert.deepEqual(filterShippedEnv(`${PUBLIC_ENV}${legacy}`), { content: PUBLIC_ENV, dropped: ['VITE_SUPABASE_ANON_KEY'] });
+  const leaks = await leaksIn({ 'electron/.env.production': `${PUBLIC_ENV}${legacy}` });
+  assert.ok(leaks.includes('electron/.env.production contains VITE_SUPABASE_ANON_KEY'), leaks.join('\n'));
+});
+
+test('the build guard rejects a publishable key that is not an sb_publishable_ key', async () => {
+  const leaks = await leaksIn({
+    'electron/.env.production': "VITE_SUPABASE_PUBLISHABLE_KEY='sb_secret_abc'\n",
+  });
+  assert.deepEqual(leaks, ['electron/.env.production: VITE_SUPABASE_PUBLISHABLE_KEY is not an sb_publishable_ key']);
+});
+
+test('the build guard finds a legacy Supabase key anywhere in the package', async () => {
+  assert.deepEqual(await leaksIn({ 'dist/assets/index.js': `const k="${LEGACY_ANON_KEY}"` }), ['a legacy Supabase key is inside app.asar']);
+  assert.deepEqual(
+    await leaksIn({ 'main.js': '' }, { 'app.asar.unpacked/debug.js': LEGACY_ANON_KEY }),
+    [`a legacy Supabase key is inside ${path.join('app.asar.unpacked', 'debug.js')}`],
+  );
 });
 
 // A variable main.ts reads but the allowlist lacks would be missing only in packaged builds.
