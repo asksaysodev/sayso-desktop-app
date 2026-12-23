@@ -3196,7 +3196,7 @@ function createCallPromptWindow(): void {
   if (callPromptWindow && !callPromptWindow.isDestroyed()) return;
 
   const win = new BrowserWindow({
-    ...WindowManager.getCallPromptWindowConfig(),
+    ...WindowManager.getCallPromptWindowConfig(cacheStore.getValue('fontSize')),
     icon: getAssetPath('icon.icns'),
     webPreferences: getCoachWebPreferences(),
   });
@@ -3261,7 +3261,6 @@ function promoteCallPromptWindow(focus: boolean): void {
   win.setFocusable(true);
   win.setAlwaysOnTop(true);
   win.setSkipTaskbar(IS_WINDOWS);
-  WindowManager.adoptCoachWindowWidth(win);
   adoptCoachWindow(win);
   win.webContents.send('call-prompt:promoted');
 

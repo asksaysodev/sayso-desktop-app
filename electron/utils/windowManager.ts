@@ -2,10 +2,10 @@ import type { BrowserWindow as BrowserWindowType } from 'electron';
 import { screen } from 'electron';
 import { WINDOW_CONFIG } from './windowConfig';
 import { IS_MAC, IS_WINDOWS } from './platform';
-import { anchoredCoachX } from './coachWindowAnchor';
+import { anchoredCoachX, coachRestingSize } from './coachWindowAnchor';
 
-// The width last asked for, per coach window. Once a window has one it keeps its
-// right edge (SAYSO-811); see coachWindowAnchor.ts for why it isn't read back.
+// The width last asked for, per coach window; see coachWindowAnchor.ts for why it
+// isn't read back.
 const coachWindowWidths = new WeakMap<BrowserWindowType, number>();
 
 /**
@@ -190,15 +190,6 @@ class WindowManager {
    * @param {number} height - Desired height
    * @returns {boolean} Success status
    */
-  /**
-   * A window already on screen that becomes the coach (the call prompt, SAYSO-566):
-   * its first coach sizing keeps its right edge, like any later one, so the pill
-   * grows out of the prompt rather than jumping to a new right edge (SAYSO-811).
-   */
-  static adoptCoachWindowWidth(coachWindow: BrowserWindowType) {
-    coachWindowWidths.set(coachWindow, coachWindow.getBounds().width);
-  }
-
   static resizeCoachWindow(coachWindow: BrowserWindowType, width: number, height: number) {
     if (!coachWindow || coachWindow.isDestroyed()) {
       console.warn('WindowManager: Cannot resize - coach window is null or destroyed');
@@ -326,15 +317,15 @@ class WindowManager {
 
   /**
    * The coach window in its prompt state (SAYSO-566): the coach's own spot and
-   * window options, sized to the prompt pill, and unable to take focus so it
+   * window options and size, with the narrower prompt pill at its left edge so
+   * the bar has room to grow right (SAYSO-962), and unable to take focus so it
    * never pulls the keyboard away from the call. main.ts turns it into the
    * regular coach (focusable, resizable by its renderer) when it's launched.
    */
-  static getCallPromptWindowConfig() {
+  static getCallPromptWindowConfig(fontSize: string | null | undefined) {
     return {
       ...this.getCoachWindowConfig(),
-      width: WINDOW_CONFIG.CALL_PROMPT.WIDTH,
-      height: WINDOW_CONFIG.CALL_PROMPT.HEIGHT,
+      ...coachRestingSize(fontSize),
       skipTaskbar: true,
       show: false,
       focusable: false,

@@ -49,6 +49,11 @@ const toolbarWindowHeight = (fs: keyof typeof TOOLBAR_SCALE) => Math.ceil(52 * T
 // because it holds the order switch even when Smart Capture (LPMAMA) is off.
 const INSIGHTS_FOOTER_HEIGHT = 36;
 
+// After a call the bar keeps its in-call width this long before it shrinks. Its
+// right edge moves, so shrinking at once would leave the second click of a
+// double-click on Stop to the app behind (SAYSO-962).
+const STOP_HOLD_MS = 500;
+
 
 interface Props {
     /** Just turned from the prompt (SAYSO-566): the pill grows from the prompt's width. */
@@ -81,6 +86,16 @@ export default function CoachWindowMain({ fromPrompt = false }: Props) {
     //CONTEXT / HOOKS
     const sessionData = useCoachWindowStore(state => state.sessionData);
     const isCoachActive = useCoachWindowStore(state => state.isCoachActive);
+    const [isHeldWide, setIsHeldWide] = useState(isCoachActive);
+    const isBarWide = isCoachActive || isHeldWide;
+    useEffect(() => {
+        if (isCoachActive) {
+            setIsHeldWide(true);
+            return;
+        }
+        const timer = setTimeout(() => setIsHeldWide(false), STOP_HOLD_MS);
+        return () => clearTimeout(timer);
+    }, [isCoachActive]);
     const coachFeature = useCoachWindowStore(state => state.coachFeature);
     const leadType = useCoachWindowStore(state => state.cue.leadType);
     const currentInsight = useCoachWindowStore(state => state.cue.currentInsight);
@@ -267,7 +282,7 @@ export default function CoachWindowMain({ fromPrompt = false }: Props) {
     // bar is and where it's heading: growing, it's at the target right away;
     // shrinking, it follows the bar down (ResizeObserver) and lands on the
     // target when the transition ends. Transparent, so the slack never shows.
-    // The bar sits at the window's right edge, and main keeps that edge in place.
+    // The bar sits at the window's left edge, and main keeps that edge in place.
     function getWidthByCurrentState() {
         const natural = Math.max(
             mainContainerRef.current?.offsetWidth ?? WINDOW_WIDTH_SIZES.BASE,
@@ -635,11 +650,11 @@ export default function CoachWindowMain({ fromPrompt = false }: Props) {
     }, [sessionData])
     
     return (
-        <div className={`coach-window${isCoachActive ? ' coach-window--active' : ''}`} ref={containerRef}>
+        <div className={`coach-window${isBarWide ? ' coach-window--active' : ''}`} ref={containerRef}>
             {/* Always the in-call width: the window stays that wide before, during and
-                after a call, and the bar grows and shrinks inside it, at its right edge.
-                Resizing the window then would move its left edge, and macOS shows a
-                frame of the old picture in the new bounds: the bar jumps (SAYSO-811). */}
+                after a call, and the bar grows and shrinks inside it, from its left edge.
+                Resizing the window on a start waits for the mic to open, and cuts the
+                bar off meanwhile (SAYSO-962). */}
             <div
                 className="main-container active coach-width-probe"
                 ref={widthProbeRef}
@@ -648,7 +663,8 @@ export default function CoachWindowMain({ fromPrompt = false }: Props) {
             <div
                 className={[
                     'main-container coach-box-bubble',
-                    isCoachActive && 'active',
+                    isBarWide && 'active',
+                    fromPrompt && 'was-prompt',
                     isGrowingFromPrompt && 'from-prompt',
                 ].filter(Boolean).join(' ')}
                 ref={mainContainerRef}
@@ -657,6 +673,7 @@ export default function CoachWindowMain({ fromPrompt = false }: Props) {
                     onRequestStop={handleRequestStop}
                     onRequestReset={handleRequestReset}
                     isPulseEnabled={isPulseEnabled}
+                    isEntering={isGrowingFromPrompt}
                     zipCodeValue={zipCodeValue}
                     setZipCodeValue={setZipCodeValue}
                     isZipDropdownOpen={isZipDropdownOpen}

@@ -22,8 +22,12 @@ const LEAD_START_BUTTONS = [
 /** After a Start press, clicks anywhere on the bar are ignored this long: the
  *  second click of a double-click would otherwise land on whatever grew under it. */
 const START_CLICK_GUARD_MS = 500;
-/** After a call ends, Close (where Stop was) ignores clicks this long. */
+/** After a call ends, Close ignores clicks this long: it sits where Stop was until
+ *  the bar shrinks (STOP_HOLD_MS in CoachWindowMain.tsx). */
 const CLOSE_GUARD_MS = 600;
+/** The controls come in one after the other this long after a start: past the
+ *  last one in CoachToolbar.css (.cw-bar--opening). */
+const OPENING_MS = 700;
 /** How long the stars twinkle when a new insight arrives. */
 const TWINKLE_MS = 900;
 
@@ -33,6 +37,8 @@ interface Props {
     onRequestStop: () => void;
     onRequestReset: () => void;
     isPulseEnabled: boolean;
+    /** Just took the call prompt's place: nothing shows yet, so it can all come in. */
+    isEntering: boolean;
     zipCodeValue: string;
     setZipCodeValue: Dispatch<SetStateAction<string>>;
     isZipDropdownOpen: boolean;
@@ -64,6 +70,7 @@ export default function CoachToolbar({
     onRequestStop,
     onRequestReset,
     isPulseEnabled,
+    isEntering,
     zipCodeValue,
     setZipCodeValue,
     isZipDropdownOpen,
@@ -95,6 +102,19 @@ export default function CoachToolbar({
     const [isSearching, setIsSearching] = useState(false);
     const [twinkle, setTwinkle] = useState(false);
     const zipInputRef = useRef<HTMLInputElement | null>(null);
+
+    // The start sequence's delays apply only while it plays: later in the call
+    // the same controls move too (opening Maps), and that must not wait.
+    const [hasOpened, setHasOpened] = useState(false);
+    const isOpening = mode === 'live' && !hasOpened;
+    useEffect(() => {
+        if (mode !== 'live') {
+            setHasOpened(false);
+            return;
+        }
+        const timer = setTimeout(() => setHasOpened(true), OPENING_MS);
+        return () => clearTimeout(timer);
+    }, [mode]);
 
     // Coming back to idle from a call, Close sits where Stop was: give the
     // second click of a double-click on Stop nothing to land on.
@@ -189,6 +209,8 @@ export default function CoachToolbar({
     const barClasses = [
         'cw-bar',
         `cw-bar--${mode}`,
+        isOpening && 'cw-bar--opening',
+        isEntering && 'cw-bar--entering',
         isSearching && 'cw-bar--search',
         isPulseEnabled && isZipComplete && !isSearching && 'cw-bar--zip',
         !isPulseEnabled && 'cw-bar--no-maps',
@@ -334,7 +356,10 @@ export default function CoachToolbar({
                 onClick={unlessDoubleClick(handleEnd)}
                 disabled={busy}
             >
-                {mode === 'live' ? <StopIcon /> : mode === 'saving' ? <LoaderCircle /> : <X />}
+                {/* Keyed, so each icon plays its own entrance */}
+                <span key={mode} className="cw-end__icon">
+                    {mode === 'live' ? <StopIcon /> : mode === 'saving' ? <LoaderCircle /> : <X />}
+                </span>
             </button>
         </div>
     );
