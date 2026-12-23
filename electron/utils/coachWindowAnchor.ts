@@ -38,6 +38,16 @@ export function coachRestingSize(fontSize: string | null | undefined): { width: 
     };
 }
 
+/**
+ * Where the window goes when a call starts. The bar then grows to fill a window
+ * that was already this wide, so nothing resizes: a widget left against the right
+ * side of the screen has to move left first, or Stop ends up off screen.
+ */
+export function coachXForCall(current: Rect, workArea: Rect): number {
+    const maxX = workArea.x + workArea.width - current.width;
+    return current.x > maxX ? Math.max(workArea.x, maxX) : current.x;
+}
+
 /** previousWidth: null for the window's first sizing. */
 export function anchoredCoachX(current: Rect, previousWidth: number | null, width: number, workArea: Rect): number {
     if (previousWidth === null || width === previousWidth) return current.x;

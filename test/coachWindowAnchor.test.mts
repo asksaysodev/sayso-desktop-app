@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { anchoredCoachX, coachRestingSize } from '../electron/utils/coachWindowAnchor.ts';
+import { anchoredCoachX, coachRestingSize, coachXForCall } from '../electron/utils/coachWindowAnchor.ts';
 
 const workArea = { x: 0, y: 25, width: 1440, height: 875 };
 const at = (x: number, width: number) => ({ x, y: 105, width, height: 54 });
@@ -29,6 +29,17 @@ test('the call prompt opens at the size the coach will ask for, so its first siz
         assert.equal(size.height, Math.ceil(height * k) + 2, `height at ${fontSize}`);
         assert.equal(anchoredCoachX(at(40, size.width), size.width, Math.round(active * k), workArea), 40);
     }
+});
+
+test('a call started against the right side of the screen moves left just enough to show Stop', () => {
+    // the idle bar (442) touching the edge: 50px of the 492px window hangs past it
+    assert.equal(coachXForCall(at(998, 492), workArea), 1440 - 492);
+});
+
+test('starting a call moves nothing when the bar already fits, or is off the left side', () => {
+    assert.equal(coachXForCall(at(40, 492), workArea), 40);
+    assert.equal(coachXForCall(at(948, 492), workArea), 948);
+    assert.equal(coachXForCall(at(-30, 492), workArea), -30);
 });
 
 test('an unknown text size opens at S', () => {

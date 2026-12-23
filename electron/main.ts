@@ -2194,6 +2194,7 @@ app.whenReady().then(async () => {
     checkOSPermissionsGranted: permissions.checkOSPermissionsGranted,
     createSplashWindow,
     sendToOnboardingWindow,
+    onCueStartPressed: () => WindowManager.fitCoachWindowForCall(global.coachWindow),
     saveCallAudioStats: (sessionId, stats) => void sendCallAudioStats(sessionId, stats),
   });
   permissions.registerPermissionsIpc();

@@ -2,7 +2,7 @@ import type { BrowserWindow as BrowserWindowType } from 'electron';
 import { screen } from 'electron';
 import { WINDOW_CONFIG } from './windowConfig';
 import { IS_MAC, IS_WINDOWS } from './platform';
-import { anchoredCoachX, coachRestingSize } from './coachWindowAnchor';
+import { anchoredCoachX, coachRestingSize, coachXForCall } from './coachWindowAnchor';
 
 // The width last asked for, per coach window; see coachWindowAnchor.ts for why it
 // isn't read back.
@@ -223,6 +223,18 @@ class WindowManager {
     } catch (error) {
       console.error('WindowManager: Error resizing coach window:', error);
       return false;
+    }
+  }
+
+  /** At the press of Start: makes room for the in-call bar, so Stop is on screen (SAYSO-962). */
+  static fitCoachWindowForCall(coachWindow: BrowserWindowType | null | undefined) {
+    if (!coachWindow || coachWindow.isDestroyed()) return;
+    try {
+      const bounds = coachWindow.getBounds();
+      const x = coachXForCall(bounds, screen.getDisplayMatching(bounds).workArea);
+      if (x !== bounds.x) coachWindow.setPosition(x, bounds.y);
+    } catch (error) {
+      console.error('WindowManager: Error making room for the in-call bar:', error);
     }
   }
 
