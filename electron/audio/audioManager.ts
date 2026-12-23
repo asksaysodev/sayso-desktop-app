@@ -353,6 +353,8 @@ export interface CueIpcDeps {
   }>;
   createSplashWindow: () => void;
   sendToOnboardingWindow: (channel: string) => void;
+  /** The press of Start, before the mic opens (which blocks main). Must never throw. */
+  onCueStartPressed: () => void;
   /** Fire and forget: must never throw or hold up the next call. */
   saveCallAudioStats: (sessionId: string, stats: CallAudioStats) => void;
 }
@@ -1422,6 +1424,7 @@ export function registerCueIpc(deps: CueIpcDeps): void {
   // Nothing is sent until start-cue brings that session; a failure here is start-cue's to return.
   ipcMain.handle('record-cue', (event: Electron.IpcMainInvokeEvent, request: CueStartRequestTiming) => {
     unsettledStarts.set(request.startId, event.sender);
+    deps.onCueStartPressed();
     const previous = releaseCue();
     if (previous.streamer) {
       console.warn('[Cue] Guard: leftover streamer — running teardown before start');

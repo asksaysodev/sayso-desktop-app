@@ -9,8 +9,8 @@
   --close-bg: #2b4a6d;
   --text: #ffffff;
 
-  /* Must match CALL_PROMPT.WIDTH in electron/utils/windowConfig.ts. Fixed:
-     splitting Start never changes it */
+  /* Must match .main-container.from-prompt in CoachWindow.css. Fixed: splitting
+     Start never changes it */
   --pill-width: 354px;
 
   /* CTA area: the copy, then Start beside the close button. Splitting spreads
@@ -43,10 +43,12 @@
   cursor: pointer;
 }
 
-/* In place, from the coach's own spot: the pill settles in from slightly left
-   and small, and leaves the same way */
+/* In place, at the left edge of a window as wide as the coach's in a call, so
+   the bar can grow right without resizing it (SAYSO-962): the pill settles in
+   from slightly left and small, and leaves the same way */
 .coach-prompt {
   display: flex;
+  width: max-content;
   font-family: Helvetica, Arial, sans-serif;
   user-select: none;
   transform-origin: left center;
@@ -69,6 +71,29 @@
 @keyframes coach-prompt-exit {
   from { opacity: 1; transform: none; }
   to { opacity: 0; transform: translateX(-8px) scale(0.96); }
+}
+
+/* The coach's bar is underneath, at this pill's size and color: only what's
+   inside the pill fades out over it (PROMPT_LEAVE_MS in CoachWindowApp.tsx) */
+.coach-prompt--leaving {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  animation: coach-prompt-leave 120ms ease forwards;
+}
+
+@keyframes coach-prompt-leave {
+  to { opacity: 0; }
+}
+
+.coach-prompt--leaving .coach-prompt-pill {
+  background: none;
+  box-shadow: none;
+}
+
+.coach-prompt--leaving .coach-prompt-starting {
+  visibility: hidden;
 }
 
 .coach-prompt-defs {
@@ -452,6 +477,11 @@
   .coach-prompt--split .coach-prompt-blob--seller,
   .coach-prompt--split .coach-prompt-blob--buyer {
     animation: none;
+  }
+
+  .coach-prompt--leaving {
+    animation: none;
+    opacity: 0;
   }
 
   .coach-prompt--starting .coach-prompt-starting {

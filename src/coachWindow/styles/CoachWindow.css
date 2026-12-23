@@ -42,15 +42,16 @@ button {
      when the prompt turns into the coach (.from-prompt)
    - before and after a call: 442 (handle, the two Start buttons, Close)
    - in a call: 492 (handle | Maps | Playbooks Insights | voice | Reset Stop)
-   It sits at the window's right edge, and the window keeps its right edge
-   (electron/utils/coachWindowAnchor.ts), so it grows and shrinks to the left
-   and Close lands exactly where Stop was. */
+   It sits at the window's left edge, and the window keeps its left edge
+   (electron/utils/coachWindowAnchor.ts): the space between the widget and the
+   side of the screen is the same at every width, and it grows and shrinks on
+   the right (SAYSO-962). */
 .coach-window .main-container {
     -webkit-app-region: drag;
     cursor: move;
     position: relative;
     box-sizing: border-box;
-    align-self: flex-end;
+    align-self: flex-start;
     flex: none;
     height: calc(52 * var(--cw-u));
     width: calc(442 * var(--cw-u));
@@ -62,12 +63,23 @@ button {
     transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* Growing for a call: the Start buttons begin to leave first (CoachToolbar.css
+   .cw-bar--opening has the rest of the sequence) */
 .coach-window .main-container.active {
     width: calc(492 * var(--cw-u));
+    transition: width 400ms cubic-bezier(0.22, 1, 0.36, 1) 80ms;
+}
+
+/* The prompt's pill is 52px tall at every text size: at M and L the bar grows
+   from it in height too */
+.coach-window .main-container.was-prompt {
+    transition-property: width, height, border-radius;
 }
 
 .coach-window .main-container.from-prompt {
     width: 354px;
+    height: 52px;
+    border-radius: 24px;
     transition: none;
 }
 
@@ -85,7 +97,7 @@ button {
 
 /* The window stays at the in-call width (CoachWindowMain.tsx), so what opens
    under the bar (banners, the market panel, insights, the stopped dialog)
-   takes the bar's width and right edge, not the window's */
+   takes the bar's width, not the window's */
 .coach-window {
     --cw-bar-w: calc(442 * var(--cw-u));
 }
@@ -96,13 +108,19 @@ button {
 
 .coach-window > :not(.main-container) {
     box-sizing: border-box;
-    align-self: flex-end;
+    align-self: flex-start;
     width: var(--cw-bar-w);
     transition: width 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.coach-window--active > :not(.main-container) {
+    transition: width 400ms cubic-bezier(0.22, 1, 0.36, 1) 80ms;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .coach-window .main-container,
+    .coach-window .main-container.active,
+    .coach-window .main-container.was-prompt,
     .coach-window > :not(.main-container) {
         transition: none;
     }

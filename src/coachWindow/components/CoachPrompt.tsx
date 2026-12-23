@@ -12,10 +12,11 @@ import '../styles/CoachPrompt.css';
 // never blurs text. Main owns the auto-hide; the ring around the close button
 // runs for the same duration and pauses with it on hover. On timeout or dismiss
 // main sends call-prompt:exit and closes the window once the exit has played.
-// Picking a lead fades both pills out and "Starting conversation" in (copy, not
-// a button). The prompt keeps its look and width until the session is up; then
-// the coach view takes over and grows straight to the active width
-// (CoachWindowApp.tsx).
+// The window is already as wide as the coach's, with the pill at its left edge.
+// Picking a lead turns it into the coach as soon as main allows it: the coach's
+// bar takes the pill's place at the same size and grows right, while this view's
+// contents fade out over it (leaving, CoachWindowApp.tsx, SAYSO-962). "Starting
+// conversation" only shows if main's answer takes a moment.
 
 const SaysoMark: React.FC = () => (
     <svg viewBox="0 0 58.78 80.89" fill="currentColor" aria-hidden="true">
@@ -24,14 +25,16 @@ const SaysoMark: React.FC = () => (
 );
 
 interface Props {
+    /** The coach view is up underneath: only the contents fade out, over its bar. */
+    leaving: boolean;
     /** A lead pill was picked and main turned this window into the coach: start
-        the session (the app swaps to the coach view once it's up). */
+        the session (the app swaps to the coach view right away). */
     onLaunched: (leadType: LeadTypeEnum) => void;
     /** The coach was opened from elsewhere while the prompt was up: swap to the coach view. */
     onPromoted: () => void;
 }
 
-export default function CoachPrompt({ onLaunched, onPromoted }: Props) {
+export default function CoachPrompt({ leaving, onLaunched, onPromoted }: Props) {
     const [exiting, setExiting] = useState(false);
     // Mirrors main's auto-hide pause, so the countdown stops with the timer
     const [hovered, setHovered] = useState(false);
@@ -100,6 +103,7 @@ export default function CoachPrompt({ onLaunched, onPromoted }: Props) {
         hovered && 'coach-prompt--paused',
         (split || starting) && 'coach-prompt--split',
         starting && 'coach-prompt--starting',
+        leaving && 'coach-prompt--leaving',
         isReconnecting && !starting && 'coach-prompt--offline',
     ].filter(Boolean).join(' ');
 
