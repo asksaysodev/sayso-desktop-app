@@ -2,6 +2,7 @@ import type { AxiosError } from 'axios';
 import type { CoachError } from '@/types/store/coachWindowStore';
 import type { Account } from '@/types/user';
 import { canManageBilling } from '@/utils/canManageBilling';
+import { CUE_CONNECTIVITY_MESSAGE, cueStartCodeMessage } from './cueStartCopy';
 import { CueStartError, isBillingRefusalError, isCuePermissionsDeniedError, isCueStartCancelledError } from '@/utils/errorReporting';
 
 /**
@@ -13,8 +14,7 @@ import { CueStartError, isBillingRefusalError, isCuePermissionsDeniedError, isCu
  * unreportable *and* worth showing.
  */
 
-export const CUE_CONNECTIVITY_MESSAGE =
-    "Couldn't connect to Sayso. Check your network and try again.";
+export { CUE_CONNECTIVITY_MESSAGE };
 
 const CUE_GENERIC_START_MESSAGE = "We couldn't start Cue. Please try again.";
 
@@ -22,27 +22,12 @@ export const CUE_STOP_MESSAGE =
     "Your session stopped, but we couldn't save it cleanly.";
 
 /**
- * `CueStartError.code` is not yet a stable code — main returns `error.message`
+ * `CueStartError.code` is mostly free-form: main returns `error.message`
  * verbatim (electron/audio/audioManager.ts:473), so everything except
- * `permissions_denied` (audioManager.ts:323) arrives as free-form English or a
- * raw Node error string. Matching on substrings is the cost of that; SAYSO-347
- * is where real codes would come from, and this table takes them unchanged the
- * day they exist because an exact code still matches its own pattern.
+ * `permissions_denied` (audioManager.ts:323) and typed mic failures
+ * (`mic_start_failed reason=…`, SAYSO-347) arrives as English or a raw Node
+ * error string. The patterns live in cueStartCopy.ts so a test can run them.
  */
-const MESSAGE_PATTERNS: ReadonlyArray<[RegExp, string]> = [
-    [
-        /failed to start microphone capture|startmicrophonecapture/i,
-        "Sayso couldn't access your microphone. Another app may be using it.",
-    ],
-    [
-        /native audio module not loaded|native module not found|startprospectstreaming method not available|native module may need to be rebuilt/i,
-        "Sayso's audio engine isn't ready. Restart the app and try again.",
-    ],
-    [
-        /enotfound|eai_again|econnrefused|etimedout|econnreset|connection timeout|socket hang up|getaddrinfo|network|fetch failed/i,
-        CUE_CONNECTIVITY_MESSAGE,
-    ],
-];
 
 /**
  * Maps a start failure to banner copy, or null when the user should see nothing.
@@ -58,8 +43,7 @@ export const cueStartErrorMessage = (error: unknown): string | null => {
     const code = error instanceof CueStartError ? error.code : undefined;
     if (!code) return CUE_GENERIC_START_MESSAGE;
 
-    const match = MESSAGE_PATTERNS.find(([pattern]) => pattern.test(code));
-    return match ? match[1] : CUE_GENERIC_START_MESSAGE;
+    return cueStartCodeMessage(code) ?? CUE_GENERIC_START_MESSAGE;
 };
 
 /**
