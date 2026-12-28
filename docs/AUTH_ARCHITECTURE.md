@@ -203,6 +203,8 @@ The single source of truth for auth in the main process. ~350 lines.
 - `getAccessToken(): Promise<string | null>` — the IPC entry point for renderers. Refreshes if the token is within 60s of expiry, otherwise returns the cached token. All concurrent callers share one in-flight refresh.
 - `getState(): AuthState` — synchronous snapshot of `{ user, isAuthenticated, accessToken }`.
 
+**Sign-in in progress:** until a sign-in completes (`_completeSignIn()`, after the MFA code if there is one), its tokens never enter the session fields. `getState()`, `hasSession()`, `getAccessToken()` and every refresh path see no session, so an aal1 token can't be used or persisted as one. When the splash closes, main calls `cancelSignIn()`: a request still in flight, or an MFA step left unfinished, is dropped (SAYSO-802).
+
 **Events:**
 - `signed-in`, `signed-out`, `token-refreshed`, `session-expired` — main listens to these and broadcasts to all windows + updates global vars + re-points the WebSockets.
 

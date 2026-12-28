@@ -1,7 +1,6 @@
 import { useState, useEffect, ReactNode } from 'react';
 import * as Sentry from '@sentry/electron/renderer';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '@/context/AuthContext';
 import SaysoLoader from '@/components/SaysoLoader';
 import Updater from './routes/Updater';
 import Updating from './routes/Updating';
@@ -16,7 +15,6 @@ const UPDATE_CHECK_TIMEOUT_MS = 15000;
 export default function UpdateGate({ children }: Props) {
     const [updateCheckDone, setUpdateCheckDone] = useState(import.meta.env.DEV);
     const [updateState, setUpdateState] = useState<UpdateState | null>(null);
-    const { user } = useAuth();
     const navigate = useNavigate();
 
     useEffect(() => {
@@ -68,11 +66,8 @@ export default function UpdateGate({ children }: Props) {
     const handleDismiss = () => {
         window.electron?.update?.dismiss();
         setUpdateState(null);
-        if (user) {
-            window.electron?.ipcRenderer?.send('splash-login-success');
-        } else {
-            navigate('/login');
-        }
+        // PostAuthRedirect picks login, permissions or closing the splash
+        navigate('/', { replace: true });
     };
 
     if (!updateCheckDone) return <SaysoLoader />;
