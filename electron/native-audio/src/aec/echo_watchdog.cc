@@ -95,9 +95,10 @@ void EchoWatchdog::Reset() {
 void EchoWatchdog::ForgetEchoPosition() {
   echoKnown_ = false;
   lowWindows_ = 0;
-  // A new device has its own normal.
+  // A new device has its own normal, and owes nothing to the old one's backoff.
   normal_.clear();
   normalPos_ = 0;
+  backoffFrames_ = quietUntil_ = 0;
 }
 
 double EchoWatchdog::NormalDb() const {
@@ -261,6 +262,10 @@ EchoWatchdog::Decision EchoWatchdog::OnFrame(const float* reference, const float
   // Only seconds that look normal teach the normal: not degraded ones, and
   // none while a recovery is still pending.
   if (actedAt_ == 0 && removed >= limits.degraded) RememberNormal(removed);
+  // A normal second ends the run of failures the backoff is for. Low seconds
+  // while the rep talks over the far end grow it too, with nothing to recover
+  // from, and an echo lost later would then wait up to a minute.
+  if (actedAt_ == 0 && removed >= limits.recovered) backoffFrames_ = quietUntil_ = 0;
   if (removed >= limits.healthy && frames_ - lastLagCheck_ >= kLearnEveryFrames) {
     // Cancellation works: remember where the echo is on this device.
     lastLagCheck_ = frames_;

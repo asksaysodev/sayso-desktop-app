@@ -94,6 +94,7 @@ constexpr uint64_t kClockJumpMinIntervalTicks = 5 * 10000000ull;  // 5 s
 constexpr int kClockJumpConfirmPackets = 20;
 constexpr int64_t kClockJumpToleranceTicks = 1000000;  // 100 ms
 constexpr uint64_t kStatsIntervalTicks = 60ull * 10000000ull;  // 60 s
+constexpr uint64_t kMicGapReportIntervalTicks = 10ull * 10000000ull;  // 10 s
 
 std::string Fmt(const char* format, ...) {
   char buf[512];
@@ -205,6 +206,8 @@ void AecPipeline::Start() {
   periodLevels_ = Levels();
   sessionLevels_ = Levels();
   watchdog_.Reset();
+  micGaps_ = lastMicGapReportHost_ = 0;
+  micGapSamples_ = 0;
   lastStatsHost_ = now_();
 
   // Opened before the worker exists: from then on only the worker touches it.
@@ -364,12 +367,14 @@ void AecPipeline::WorkerMain() {
     ProcessFrames();
     UpdateRouting();
     ReportDeliveryTrouble();
+    ReportMicGaps(false);
     const uint64_t now = now_();
     if (now - lastStatsHost_ >= kStatsIntervalTicks) {
       lastStatsHost_ = now;
       EmitStats("aec_stats");
     }
   }
+  ReportMicGaps(true);
   EmitStats("aec_stopped");
 #ifdef SAYSO_AEC_DIAG_RECORDING
   if (recorder_.IsOpen()) {
@@ -604,8 +609,9 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
         captureSkew_ = track.errEma;
         ShiftReference(-step);
         track.resyncs++;
-        emit_(Fmt("aec_resynced path=%s reason=mic_gap shift_ms=%.1f", track.name,
-                  static_cast<double>(step) * 1000.0 / kProcessRate));
+        micGaps_++;
+        micGapSamples_ += step;
+        ReportMicGaps(false);
       } else if (broke) {
         // Far off its own trend: the stream broke (lost audio, device
         // hiccup). Re-place it, and start the engine over.
@@ -669,6 +675,23 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
     }
     captureArrivals_.emplace_back(end, meta.arrivalHost);
   }
+}
+
+// The first gap is reported at once, then at most one line per interval with
+// the gaps since the last: a slow PC can lose mic audio several times a second.
+void AecPipeline::ReportMicGaps(bool sessionEnd) {
+  if (micGaps_ == 0) {
+    return;
+  }
+  const uint64_t now = now_();
+  if (!sessionEnd && lastMicGapReportHost_ != 0 && now - lastMicGapReportHost_ < kMicGapReportIntervalTicks) {
+    return;
+  }
+  lastMicGapReportHost_ = now;
+  emit_(Fmt("aec_resynced path=mic reason=mic_gap shift_ms=%.1f gaps=%llu",
+            static_cast<double>(micGapSamples_) * 1000.0 / kProcessRate, static_cast<unsigned long long>(micGaps_)));
+  micGaps_ = 0;
+  micGapSamples_ = 0;
 }
 
 // Moves the reference on the mic's timeline by `samples` (negative = earlier),
