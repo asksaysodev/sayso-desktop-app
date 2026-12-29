@@ -12,6 +12,12 @@ test('other typed mic start failures get the microphone copy', () => {
   }
 });
 
+test('internal mic start failures do not blame another app', () => {
+  for (const reason of ['already_active', 'callback_empty']) {
+    assert.equal(cueStartCodeMessage(`mic_start_failed reason=${reason}`), null, reason);
+  }
+});
+
 test('the untyped mic failure keeps its copy', () => {
   assert.equal(cueStartCodeMessage('Failed to start microphone capture'), CUE_MIC_BUSY_MESSAGE);
 });

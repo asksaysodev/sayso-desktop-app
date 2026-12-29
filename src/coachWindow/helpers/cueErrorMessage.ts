@@ -22,14 +22,6 @@ export const CUE_STOP_MESSAGE =
     "Your session stopped, but we couldn't save it cleanly.";
 
 /**
- * `CueStartError.code` is mostly free-form: main returns `error.message`
- * verbatim (electron/audio/audioManager.ts:473), so everything except
- * `permissions_denied` (audioManager.ts:323) and typed mic failures
- * (`mic_start_failed reason=…`, SAYSO-347) arrives as English or a raw Node
- * error string. The patterns live in cueStartCopy.ts so a test can run them.
- */
-
-/**
  * Maps a start failure to banner copy, or null when the user should see nothing.
  *
  * Null means permissions_denied: main has already surfaced the splash window and
