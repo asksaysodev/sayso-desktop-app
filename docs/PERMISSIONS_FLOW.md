@@ -62,7 +62,7 @@ PostAuthRedirect (default route "/")
  └─ authenticated
         ↓
      isPermissionsComplete()?  (permissions-get-flag IPC)
-        ├─ true  → splash-login-success (close splash; open onboarding if status incomplete)
+        ├─ true  → splash-login-success (close splash; open onboarding if status incomplete, or the coach if a launch link is pending)
         └─ false → /permissions
                        ↓
                   Mic step: "Allow Microphone" → inline dialog (askForMediaAccess)
@@ -202,6 +202,8 @@ The poll is what replaces the macOS relaunch. Windows has no dialog and no per-a
 Starting it at boot rather than on Continue is deliberate: the splash is not the only way out of `/permissions`. A user can close it with the title-bar X, fix the microphone in Settings themselves, and open Cue straight from the tray — `open-coach-window` only gates on `isMicGranted()`, so it never routes back through the splash. Tying the load to Continue left that session with no playbooks, no font size and no profile until an offline→online flap. `replayPendingOnboardingStatus()` is deliberately **not** inside the helper, because each path must replay exactly once.
 
 On the splash path the replay and the onboarding gate live in `runPostSplashSteps()`, called from `splash-login-success`, or from the splash's `closed` handler when the user closes it by hand after permissions are complete (the tap backend's success views and the declined upgrade screen say "You can close this window now"). `splash-login-success` sets `splashFinishHandled` before closing, so the two never both run.
+
+Both paths also open the coach when the splash came from the web app's launch link (`sayso://launch-coach` while signed out or on the permissions screen, SAYSO-802), with opener `web_app`. Onboarding still wins if it's due. The pending launch is dropped when the splash closes before sign-in and permissions are done. It lives in memory, so the ScreenCaptureKit "Quit and Reopen" loses it.
 
 ### Testing
 Flip either switch off in Settings → Privacy & security → Microphone and launch: the splash routes to `/permissions`, `start-cue` returns `permissions_denied`, and opening the coach window re-surfaces the splash instead. Flip it back on and relaunch: straight to the tray. Works from `npm run dev`.

@@ -74,6 +74,9 @@ function isExpectedRefreshFailure(error: unknown): boolean {
 // place of the raw error string (SAYSO-602).
 const NETWORK_RETRY_MESSAGE = "Couldn't reach Sayso. Check your connection and try again.";
 
+// The window that asked is gone by then, so this text is not expected on screen.
+const SIGN_IN_CANCELLED = { success: false, error: 'Sign-in was cancelled.' };
+
 /** User-facing text for a sign-in / MFA failure: friendly for network-class errors, Supabase's own message otherwise. */
 function signInErrorMessage(error: unknown): string {
   if (error instanceof AuthError && (error.kind === 'network' || isTransientUpstreamStatus(error.status))) {
@@ -105,6 +108,13 @@ export class AuthManager extends EventEmitter {
   // (proactive expiry timer, transient retry backoff) so we don't generate Sentry
   // noise during an extended outage. Cleared by forceRefresh() / signIn().
   private paused = false;
+  // A sign-in in progress stays out of the session fields above until it completes, so
+  // nothing can read, refresh or persist its aal1 token as a session (SAYSO-802).
+  // The token is held here only while the MFA code is awaited.
+  private mfaAccessToken: string | null = null;
+  // Bumped by each signIn() and by cancelSignIn(): an attempt that finds it changed
+  // after an await was abandoned and drops its result.
+  private signInAttempt = 0;
 
   constructor() {
     super();
@@ -163,47 +173,39 @@ export class AuthManager extends EventEmitter {
    * up with verifyMFA() before the session is considered fully authenticated.
    */
   async signIn(email: string, password: string): Promise<SignInResult> {
-    // Set once this attempt has put its own tokens in memory, so a failure only
-    // ever clears what this attempt created.
-    let tokensSet = false;
+    this.cancelSignIn();
+    const attempt = this.signInAttempt;
     try {
       const data = await this._post<{ access_token: string; refresh_token: string }>(
         '/auth/v1/token?grant_type=password',
         { email, password },
       );
-
-      this._setTokens(data.access_token, data.refresh_token);
-      tokensSet = true;
+      if (attempt !== this.signInAttempt) return SIGN_IN_CANCELLED;
 
       // Check for enrolled TOTP factors to determine if MFA step is needed.
       // Fails closed (SAYSO-602): if the lookup errors we cannot tell whether the
       // account has MFA, so we must not treat it as "none" and complete an aal1
-      // sign-in. The catch below drops the in-memory tokens and reports a
-      // retryable error; nothing has been persisted or emitted yet.
+      // sign-in. Nothing has touched the session yet, so there is nothing to undo.
       let factors: MFAFactor[];
       try {
-        factors = await this._getVerifiedFactors();
+        factors = await this._getVerifiedFactors(data.access_token);
       } catch (lookupError: any) {
         console.warn('[AuthManager] MFA factor lookup failed — failing sign-in closed:', lookupError?.message);
-        this._clearSession();
         return { success: false, error: NETWORK_RETRY_MESSAGE };
       }
+      if (attempt !== this.signInAttempt) return SIGN_IN_CANCELLED;
+
       const payload = this._decodePayload(data.access_token);
       const currentAAL = payload?.aal ?? 'aal1';
 
       if (factors.length > 0 && currentAAL === 'aal1') {
-        // Keep tokens in memory but don't persist — MFA must complete first
+        this.mfaAccessToken = data.access_token;
         return { success: true, mfaRequired: true, mfaFactors: factors };
       }
 
-      saveRefreshToken(this.refreshToken!);
-      this._scheduleRefresh();
-      this.emit('signed-in', this.getState());
+      this._completeSignIn(data.access_token, data.refresh_token);
       return { success: true };
     } catch (error: any) {
-      // Drop any aal1 tokens set before the failure (memory only — nothing from
-      // this attempt was persisted).
-      if (tokensSet) this._clearSession();
       return { success: false, error: signInErrorMessage(error) };
     }
   }
@@ -213,39 +215,51 @@ export class AuthManager extends EventEmitter {
    * Must be called after signIn() when mfaRequired is true.
    */
   async verifyMFA(factorId: string, code: string): Promise<{ success: boolean; error?: string }> {
-    if (!this.accessToken) {
+    const accessToken = this.mfaAccessToken;
+    if (!accessToken) {
       return { success: false, error: 'No active session to elevate' };
     }
 
+    const attempt = this.signInAttempt;
     try {
       const challenge = await this._post<{ id: string }>(
         `/auth/v1/factors/${factorId}/challenge`,
         {},
-        this.accessToken,
+        accessToken,
       );
 
       const result = await this._post<{ access_token: string; refresh_token: string }>(
         `/auth/v1/factors/${factorId}/verify`,
         { challenge_id: challenge.id, code },
-        this.accessToken,
+        accessToken,
       );
+      if (attempt !== this.signInAttempt) return SIGN_IN_CANCELLED;
 
-      // MFA verify returns a new aal2 token pair — replaces the aal1 tokens
-      this._setTokens(result.access_token, result.refresh_token);
-      saveRefreshToken(this.refreshToken!);
-      this._scheduleRefresh();
-      this.emit('signed-in', this.getState());
+      // MFA verify returns a new aal2 token pair
+      this.mfaAccessToken = null;
+      this._completeSignIn(result.access_token, result.refresh_token);
       return { success: true };
     } catch (error: any) {
       return { success: false, error: signInErrorMessage(error) };
     }
   }
 
+  /** The only way a sign-in becomes the session. Saves first: if that throws, memory is untouched. */
+  private _completeSignIn(accessToken: string, refreshToken: string): void {
+    saveRefreshToken(refreshToken);
+    this._setTokens(accessToken, refreshToken);
+    this._scheduleRefresh();
+    this.emit('signed-in', this.getState());
+  }
+
   async signOut(): Promise<void> {
-    if (this.accessToken) {
+    // "Back to Log In" on the MFA screen signs out too, with only the aal1 token to revoke
+    const token = this.accessToken ?? this.mfaAccessToken;
+    if (token) {
       // Fire-and-forget — don't block local sign-out on network failure
-      this._post('/auth/v1/logout', {}, this.accessToken).catch(() => {});
+      this._post('/auth/v1/logout', {}, token).catch(() => {});
     }
+    this.cancelSignIn();
     this._clearSession();
     clearRefreshToken();
     this.emit('signed-out');
@@ -320,6 +334,15 @@ export class AuthManager extends EventEmitter {
    */
   hasSession(): boolean {
     return this.refreshToken !== null;
+  }
+
+  /**
+   * Abandons a sign-in in progress (the splash was closed), whether it is waiting on
+   * the network or on the MFA code. A completed session is not affected.
+   */
+  cancelSignIn(): void {
+    this.signInAttempt++;
+    this.mfaAccessToken = null;
   }
 
   isNetworkRetryPending(): boolean {
@@ -514,12 +537,10 @@ export class AuthManager extends EventEmitter {
    * Returns the user's verified TOTP factors by fetching /auth/v1/user.
    * Used after password sign-in to determine if an MFA step is required.
    * Errors propagate: an empty list must mean "no MFA enrolled", never "lookup
-   * failed" (SAYSO-602). The no-token guard is unreachable from signIn() but
-   * kept as a defensive no-op.
+   * failed" (SAYSO-602).
    */
-  private async _getVerifiedFactors(): Promise<MFAFactor[]> {
-    if (!this.accessToken) return [];
-    const user = await this._get<{ factors?: MFAFactor[] }>('/auth/v1/user', this.accessToken);
+  private async _getVerifiedFactors(accessToken: string): Promise<MFAFactor[]> {
+    const user = await this._get<{ factors?: MFAFactor[] }>('/auth/v1/user', accessToken);
     return (user.factors ?? []).filter(f => f.status === 'verified' && f.factor_type === 'totp');
   }
 
