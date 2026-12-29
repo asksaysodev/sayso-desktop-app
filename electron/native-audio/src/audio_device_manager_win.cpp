@@ -102,7 +102,6 @@
 // point mmdeviceapi.h is first processed.
 #include <initguid.h>
 #include <windows.h>
-#include <avrt.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
@@ -872,11 +871,23 @@ bool g_aecRequested = [] {
 // on, into the same queue and format contract as captured packets.
 void DeliverAecAudio(const uint8_t* bytes, size_t size, double sampleRate, int channels, int bitDepth, bool isFloat);
 
+// setAudioPriority (SAYSO-737): read when an audio thread starts, so a change applies to the next one.
+std::atomic<bool> g_audioPriority{false};
+
 // Echo-cancellation worker thread: the priority Windows gives audio work
 // (MMCSS "Pro Audio"). At normal priority it lost the CPU for 20-65 ms at a
 // time while the app was starting, holding up the mic and the reference.
 // Without MMCSS (service disabled), the highest normal thread priority.
+// Only with setAudioPriority on, and never on a 2-core PC: unlike the capture
+// threads this one does real work, and there it would take that CPU time from
+// the call itself.
 std::string RaiseAecWorkerPriority() {
+  if (!g_audioPriority.load(std::memory_order_acquire)) {
+    return "normal reason=switched_off";
+  }
+  if (GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) <= 2) {
+    return "normal reason=few_cores";
+  }
   DWORD taskIndex = 0;
   if (AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex)) {
     return "mmcss=pro_audio";
@@ -934,13 +945,9 @@ const int64_t kStreamTimingReportIntervalMs = 60000;
 // Shorter spans make the measured rate mostly packet-timing jitter.
 const double kMinRateSpanSeconds = 1.0;
 
-// setAudioPriority (SAYSO-737): read when a capture thread starts, so a change applies to the next one.
-std::atomic<bool> g_audioPriority{false};
-
 // Runs the current capture thread at Windows' audio priority (MMCSS) for as long as it lives, so a
 // busy CPU is less likely to keep it from emptying the 200 ms WASAPI buffer in time. These threads
-// only copy packets. The echo cancellation worker stays at normal priority: on a 2-core PC it would
-// take that CPU time from the call itself.
+// only copy packets, so this is safe on any PC (the echo cancellation worker: RaiseAecWorkerPriority).
 struct CapturePriority {
   HANDLE task = nullptr;
 

@@ -197,6 +197,7 @@ class AecPipeline {
   void EndTrack(Track& track, const char* why);
   void WriteFifo(Track& track, int64_t index, const float* data, size_t n);
   void ShiftReference(int64_t samples);
+  void ReportMicGaps(bool sessionEnd);
   int64_t TimelineIndex(uint64_t hostTime) const;
   void ProcessFrames();
   void ApplyPendingReset();
@@ -263,6 +264,10 @@ class AecPipeline {
   std::vector<float> renderFrame_;
   std::vector<float> cleanFrame_;
   uint64_t lastStatsHost_ = 0;
+  // Mic gaps absorbed since the last mic_gap event.
+  uint64_t micGaps_ = 0;
+  int64_t micGapSamples_ = 0;
+  uint64_t lastMicGapReportHost_ = 0;
 
   // Counters for the current session, reported in aec_stats / aec_stopped.
   uint64_t captureFrames_ = 0;

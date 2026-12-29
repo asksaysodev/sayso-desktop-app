@@ -331,8 +331,9 @@ Sync diagnostics, never throws, safe at any time.
 
 ### `setAudioPriority(on: boolean)` → `void`
 Runs audio threads started from now on at a higher priority (SAYSO-737); running
-ones keep theirs. Windows: the capture threads (MMCSS "Pro Audio"). macOS: the
-echo cancellation worker. Default off. Throws `TypeError` unless `on` is a
+ones keep theirs. Windows: the capture threads (MMCSS "Pro Audio"), and the echo
+cancellation worker on PCs with more than 2 logical cores. macOS: the echo
+cancellation worker. Default off. Throws `TypeError` unless `on` is a
 boolean. Optional: `index.js` returns `false` when it is absent. See
 [CALL_AUDIO_STATS.md](CALL_AUDIO_STATS.md).
 
@@ -500,12 +501,12 @@ Only `aec_failed` is a failure (escalated); the rest are breadcrumbs.
 | `aec_started rate=48000 frame_ms=10` | echo canceller started with the mic session |
 | `aec_stream_started path=mic\|system stream= rate=` / `aec_stream_ended … reason=` | a capture stream (re)started or ended: device change, format change, stop |
 | `aec_engine_ready engine= reason=` | canceller (re)started; `reason` says why (`mic_stream_changed`, `system_stream_changed`, `reference_lost`, `mic_timing_jump`, `echo_realigned`, `echo_degraded`, …) |
-| `aec_worker_priority mmcss=pro_audio` / `mmcss=unavailable error= fallback=highest` | the canceller's worker thread runs at Windows' audio priority (MMCSS "Pro Audio"), so a busy system (an app cold start) does not stall it |
+| `aec_worker_priority mmcss=pro_audio` / `mmcss=unavailable error= fallback=highest` / `normal reason=switched_off\|few_cores` | the canceller's worker thread runs at Windows' audio priority (MMCSS "Pro Audio"), so a busy system (an app cold start) does not stall it; at normal priority when `setAudioPriority` is off or the PC has 2 logical cores or fewer |
 | `aec_engine_unavailable reason=not_built` | build without the WebRTC library (development only; release builds refuse to build without it): mic passes through |
 | `aec_reference_present` / `aec_reference_missing reason=system_audio_not_started\|system_audio_stopped` | system audio appeared or went away; without it the mic passes through |
 | `aec_resynced path= reason=jump\|slip` | a stream's timing broke or drifted too far and was re-aligned |
-| `aec_resynced path=mic reason=mic_gap shift_ms=` | the mic lost that much audio (a device overrun, typically while the system is busy); the reference was moved with it at once, so the echo stays aligned |
-| `aec_degraded reduction_db= normal_db= limit_db= echo_corr= residual_corr= echo_lag_ms= expected_lag_ms= action=realign shift_ms=\|restart` | **the watchdog**: echo removal stayed under `limit_db` for 2 s while the far end talked. The limit follows the device: `normal_db` is its usual removal in this call (the median of its recent normal seconds, `unknown` for the first 10), and the limit is 6 dB under it, between 6 and 8 dB (6 until the normal is known). Also, the mic clearly carried the far end's echo (`echo_corr`) and the cleaned mic still did (`residual_corr`). `echo_lag_ms` is where the echo was measured, `expected_lag_ms` where it sat while cancellation worked (`unknown` if never measured). `action=realign` moved the reference by `shift_ms` and restarted the canceller; `action=restart` only restarted it. Not raised for the rep talking over the far end, or on a headset. Repeated actions back off (5 s, doubling to 60 s) |
+| `aec_resynced path=mic reason=mic_gap shift_ms= gaps=` | the mic lost that much audio (a device overrun, typically while the system is busy); the reference was moved with it at once, so the echo stays aligned. The first gap is logged at once, then at most one line every 10 s with the total of the `gaps` since the last line |
+| `aec_degraded reduction_db= normal_db= limit_db= echo_corr= residual_corr= echo_lag_ms= expected_lag_ms= action=realign shift_ms=\|restart` | **the watchdog**: echo removal stayed under `limit_db` for 2 s while the far end talked. The limit follows the device: `normal_db` is its usual removal in this call (the median of its recent normal seconds, `unknown` for the first 10), and the limit is 6 dB under it, between 6 and 8 dB (6 until the normal is known). Also, the mic clearly carried the far end's echo (`echo_corr`) and the cleaned mic still did (`residual_corr`). `echo_lag_ms` is where the echo was measured, `expected_lag_ms` where it sat while cancellation worked (`unknown` if never measured). `action=realign` moved the reference by `shift_ms` and restarted the canceller; `action=restart` only restarted it. Not raised for the rep talking over the far end, or on a headset. Repeated checks back off (5 s, doubling to 60 s) until a second of normal removal or a device change |
 | `aec_recovered reduction_db= after_s=` | after an `aec_degraded` action, echo removal is back to normal: over 10 dB, or close to the device's own normal where that is lower (at least 2 dB over the limit); `after_s` from the action |
 | `aec_realign_limited bias_ms=` | the watchdog's realignments would have moved the reference more than 100 ms in total: they were undone and the canceller restarted from the timestamps instead (each ms the reference moves earlier is a ms of mic latency) |
 | `aec_timestamps_untrusted path= offset_s=` | a device stamps buffers on a foreign clock (seen with Remote Desktop); placed by arrival time instead |
