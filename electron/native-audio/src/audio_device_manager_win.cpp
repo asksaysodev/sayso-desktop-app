@@ -29,8 +29,8 @@
 // used purely as a wake signal; the JS-thread drain empties the whole deque in
 // FIFO order per wakeup, invoking callback(buffer, format) once per queued
 // chunk — the JS-facing signature and per-chunk semantics are unchanged.
-// Capacity is fixed (64 entries per path, ~640ms of headroom at a typical
-// ~10ms WASAPI period) so this cannot grow unboundedly; on overflow the
+// Capacity is fixed (256 entries per path, 1-2.5 s of headroom at a typical
+// 5-10ms packet) so this cannot grow unboundedly; on overflow the
 // *oldest* entry is dropped (bounds latency) and a
 // "<path>_queue_overflow dropped=N" lifecycle event is emitted, so a drop is
 // observable instead of silent. This is implemented entirely in this file —
@@ -102,6 +102,7 @@
 // point mmdeviceapi.h is first processed.
 #include <initguid.h>
 #include <windows.h>
+#include <avrt.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <avrt.h>
@@ -314,8 +315,12 @@ void ChannelDrainCallback(uv_async_t* handle) {
   static_cast<AudioDeliveryChannel*>(handle->data)->Drain();
 }
 
-AudioDeliveryChannel g_systemChannel("system_audio", 64);
-AudioDeliveryChannel g_micChannel("microphone", 64);
+// 256 entries: 1-2.5 s of audio, depending on the device's packet size, at
+// most a few MB. Enough to ride out the app's main thread stalling for a
+// second (seen right after a cold launch, under CPU load), where 64 entries
+// lost the rep's audio.
+AudioDeliveryChannel g_systemChannel("system_audio", 256);
+AudioDeliveryChannel g_micChannel("microphone", 256);
 
 // SAYSO-459: mic engine timing for getMicInputDiagnostics. GetTickCount64 ms; 0 = never.
 std::atomic<int64_t> g_micDiagLastDefaultCaptureChangeMs{0};  // set from the IMMNotificationClient thread
@@ -867,6 +872,20 @@ bool g_aecRequested = [] {
 // on, into the same queue and format contract as captured packets.
 void DeliverAecAudio(const uint8_t* bytes, size_t size, double sampleRate, int channels, int bitDepth, bool isFloat);
 
+// Echo-cancellation worker thread: the priority Windows gives audio work
+// (MMCSS "Pro Audio"). At normal priority it lost the CPU for 20-65 ms at a
+// time while the app was starting, holding up the mic and the reference.
+// Without MMCSS (service disabled), the highest normal thread priority.
+std::string RaiseAecWorkerPriority() {
+  DWORD taskIndex = 0;
+  if (AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex)) {
+    return "mmcss=pro_audio";
+  }
+  const DWORD error = GetLastError();
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+  return "mmcss=unavailable error=" + std::to_string(error) + " fallback=highest";
+}
+
 // JS thread: alongside a successful mic start, or when the switch is turned
 // on mid-call. Runs when echo cancellation is switched on, or for
 // diagnostics (SAYSO_AEC_DIAG=1, where nothing is delivered from it).
@@ -878,6 +897,7 @@ void StartAecIfEnabled() {
   if (!aec) {
     aec = new sayso::aec::AecPipeline(EmitAecEvent, HostTimeNow, AwakeTimeNow);
     aec->SetDeliverySink(DeliverAecAudio);
+    aec->SetWorkerThreadHook(RaiseAecWorkerPriority);
     g_aec.store(aec, std::memory_order_release);
   }
   aec->SetEnabled(g_aecRequested);

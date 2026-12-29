@@ -17,7 +17,7 @@ if (-not $vsPath) { throw "Visual Studio 2022 with C++ tools is not installed" }
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
 $env:Path = "$(Split-Path $vswhere);$env:Path"  # vcvars looks vswhere up on PATH
 
-$sources = @("aec_engine.cc", "aec_pipeline.cc", "audio_format.cc", "diagnostic_recorder.cc", "resampler.cc") |
+$sources = @("aec_engine.cc", "aec_pipeline.cc", "audio_format.cc", "diagnostic_recorder.cc", "echo_watchdog.cc", "resampler.cc") |
   ForEach-Object { "`"$(Join-Path $nativeAudio "src/aec/$_")`"" }
 $defines = ""
 $libs = ""
