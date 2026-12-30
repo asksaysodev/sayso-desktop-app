@@ -281,7 +281,7 @@ body {
     font-size: var(--pbw-fs-body);
     font-weight: 600;
     line-height: 24px;
-    margin: 0;
+    margin: 0 0 8px;
     color: #F2F6FC;
 }
 .playbook-block-h2:first-child {
@@ -292,14 +292,14 @@ body {
     font-size: var(--pbw-fs-body);
     line-height: 24px;
     font-weight: 500;
-    margin: 0;
+    margin: 0 0 4px;
     color: #DBE4F0;
 }
 
 .playbook-block-ul {
     list-style: none;
     padding: 0;
-    margin: 0;
+    margin: 0 0 4px;
 }
 .playbook-block-ul li {
     font-size: var(--pbw-fs-body);
