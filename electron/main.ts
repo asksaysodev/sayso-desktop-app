@@ -48,6 +48,7 @@ import { removeLegacyCacheFiles } from './store/persistentStore';
 import { formatLogArgs } from './shared/redact';
 import { enforceLogRetention } from './utils/logRetention';
 import { noteCoachOpened, noteCoachClosed, getCoachOpener } from './utils/coachOpener';
+import { resolveCoachLaunch, resolveAfterSplash } from './utils/coachLaunch';
 import type { CoachOpener } from './shared/cueLaunchSource';
 
 Sentry.init(sentryConfig);
@@ -1099,9 +1100,9 @@ let trayMenuHiddenAt = 0;
 // A Dock click on an open menu blurs it (hiding it) just before 'activate'
 // fires; without this the activate would immediately re-show it.
 const LAUNCHER_TOGGLE_GRACE_MS = 300;
-// Set once boot has built the tray and routed the first window. A Windows
-// launcher click can arrive during boot, when opening the menu or a splash
-// isn't safe yet.
+// Set once boot has restored the session, built the tray and routed the first
+// window. A Windows launcher click or a launch-coach link can arrive during boot,
+// when opening the menu or a splash isn't safe yet.
 let launcherActivationReady = false;
 // Windows: a launcher-opened menu may never be given focus, and blur is the only
 // thing that closes it. Without focus it closes itself instead — after this
@@ -1813,6 +1814,13 @@ const isDev = !app.isPackaged;
 let splashWindowInstance: BrowserWindowType | null = null;
 // Set when splash-login-success closes the splash: it runs the post-permissions steps itself.
 let splashFinishHandled = false;
+// A launch link arrived while signed out or on the permissions screen: open the coach once
+// this splash is done (SAYSO-802).
+// Lives and dies with the splash, so closing it without signing in forgets the launch.
+let openCoachAfterSplash = false;
+// This splash opened with permissions missing. They read complete as soon as they're granted,
+// while its permissions screen is still up.
+let splashOwesPermissions = false;
 
 // --- Splash Window (Auth / Loading Screen) ---
 const createSplashWindow = (opts: { logout?: boolean; reason?: 'session-expired' } | boolean = {}) => {
@@ -1821,6 +1829,7 @@ const createSplashWindow = (opts: { logout?: boolean; reason?: 'session-expired'
 
   if (splashWindowInstance && !splashWindowInstance.isDestroyed()) {
     if (reason) splashWindowInstance.webContents.send('splash:show-reason', reason);
+    if (splashWindowInstance.isMinimized()) splashWindowInstance.restore();
     splashWindowInstance.focus();
     return;
   }
@@ -1850,6 +1859,7 @@ const createSplashWindow = (opts: { logout?: boolean; reason?: 'session-expired'
   });
 
   splashWindowInstance = splashWindow;
+  splashOwesPermissions = !permissions.isPermissionsComplete();
 
   const params = new URLSearchParams();
   if (logout) params.set('logout', 'true');
@@ -1871,16 +1881,24 @@ const createSplashWindow = (opts: { logout?: boolean; reason?: 'session-expired'
 
   splashWindow.on('closed', () => {
     const finishedByRenderer = splashFinishHandled;
+    const launchPending = openCoachAfterSplash;
     splashFinishHandled = false;
+    openCoachAfterSplash = false;
+    splashOwesPermissions = false;
     splashWindowInstance = null;
+    authManager.cancelSignIn();
     // The tap-backend upgrade screen ends with a "Done" button that just closes the window (or the user
     // closes it by hand), so splash-login-success never runs. When boot found permissions
     // incomplete it deferred the post-permissions steps to that IPC, so run them here instead.
     if (finishedByRenderer || isAppQuitting) return;
-    if (!authManager.getState().isAuthenticated || !permissions.isPermissionsComplete()) return;
+    if (!authManager.getState().isAuthenticated || !permissions.isPermissionsComplete()) {
+      if (launchPending) console.log('[MAIN] splash closed before sign-in or permissions were done — dropping the pending coach launch');
+      return;
+    }
     void runPostSplashSteps().then((openOnboarding) => {
-      console.log('[MAIN] splash closed by user after permissions — opening onboarding:', openOnboarding);
-      if (openOnboarding && !isAppQuitting) createOnboardingWindow();
+      // The session can end during that wait (tray Log Out, expiry)
+      if (isAppQuitting || !authManager.hasSession()) return;
+      openAfterSplash('splash closed by user after permissions', { openOnboarding, launchPending, launchCoachPressed: false });
     });
   });
 };
@@ -1904,17 +1922,33 @@ ipcMain.on('open-external', (event: Electron.IpcMainInvokeEvent, url: string) =>
 
 // Permissions IPC (permissions-*) is registered via permissions.registerPermissionsIpc().
 
-// Set when a `launch-coach` deep link arrives before the app is ready (cold
-// launch via protocol). Flushed once `app.whenReady()` resolves — calling
-// createCoachWindow() before 'ready' crashes because the `screen` module is
-// not yet available (SAYSO-268).
+// Set when a `launch-coach` deep link arrives before boot is done, and flushed at the
+// end of whenReady(). Before 'ready', createCoachWindow() crashes because the `screen`
+// module is not yet available (SAYSO-268); after it but mid-boot, the session may still
+// be being restored and would read as signed out (SAYSO-802).
 let pendingLaunchCoach = false;
 
 function openCoachFromProtocol() {
-  if (!isCoachWindowOpen()) {
-    createCoachWindow('web_app');
-  } else {
-    global.coachWindow?.focus();
+  const splashOpen = !!splashWindowInstance && !splashWindowInstance.isDestroyed();
+  const action = resolveCoachLaunch({
+    bootDone: launcherActivationReady,
+    hasSession: authManager.hasSession(),
+    splashUnfinished: splashOpen
+      && (openCoachAfterSplash || splashFinishHandled || splashOwesPermissions || !permissions.isPermissionsComplete()),
+  });
+  console.log('[MAIN] launch-coach link:', action);
+
+  switch (action) {
+    case 'defer':
+      pendingLaunchCoach = true;
+      return;
+    case 'splash-first':
+      openCoachAfterSplash = true;
+      createSplashWindow();
+      return;
+    case 'open-coach':
+      if (isCoachWindowOpen()) global.coachWindow?.focus();
+      else createCoachWindow('web_app');
   }
 }
 
@@ -1954,13 +1988,6 @@ function handleDeepLink(url: string): void {
   }
 
   if (urlObj.hostname === 'launch-coach') {
-    // A cold launch (notably macOS open-url) can deliver this before whenReady
-    // resolves; creating the coach window touches `screen`, which throws before
-    // 'ready'. Defer and let the whenReady flush handle it.
-    if (!app.isReady()) {
-      pendingLaunchCoach = true;
-      return;
-    }
     openCoachFromProtocol();
   }
 }
@@ -2006,9 +2033,9 @@ function setupDeepLinkHandling(): void {
     }
   });
 
-  // Cold launch: the URL is in this process's own argv. handleDeepLink defers
-  // window creation until ready (pendingLaunchCoach), just like macOS open-url,
-  // so the whenReady flush below opens the window.
+  // Cold launch: the URL is in this process's own argv. It waits for the end of
+  // boot (pendingLaunchCoach), just like macOS open-url, and the flush at the end
+  // of whenReady opens the window.
   const coldLaunchUrl = findDeepLinkArg(process.argv);
   if (coldLaunchUrl) handleDeepLink(coldLaunchUrl);
 }
@@ -2194,6 +2221,7 @@ app.whenReady().then(async () => {
     checkOSPermissionsGranted: permissions.checkOSPermissionsGranted,
     createSplashWindow,
     sendToOnboardingWindow,
+    onCueStartPressed: () => WindowManager.fitCoachWindowForCall(global.coachWindow),
     saveCallAudioStats: (sessionId, stats) => void sendCallAudioStats(sessionId, stats),
   });
   permissions.registerPermissionsIpc();
@@ -2275,9 +2303,11 @@ app.whenReady().then(async () => {
   registerTrayIconMenu();
   setupGlobalShortcut();
 
-  // Flush a launch-coach deep link that arrived during a cold launch, before
-  // the app was ready — queued by setupDeepLinkHandling on any platform
-  // (macOS open-url / Windows-Linux argv). Safe to create windows now (SAYSO-268).
+  launcherActivationReady = true;
+
+  // Flush a launch-coach deep link that arrived during boot — queued by
+  // openCoachFromProtocol on any platform (macOS open-url / Windows-Linux argv).
+  // Safe to create windows now (SAYSO-268).
   if (pendingLaunchCoach) {
     pendingLaunchCoach = false;
     openCoachFromProtocol();
@@ -2289,7 +2319,6 @@ app.whenReady().then(async () => {
   // through 'second-instance' instead, which waits for this point via
   // launcherActivationReady.
   app.on('activate', handleLauncherActivation);
-  launcherActivationReady = true;
 });
 
 // Cleanup audio capture before app quits
@@ -2628,13 +2657,17 @@ ipcMain.handle('get-app-settings-window-open-state', () => {
 // Opens the coach window on a user action — checks mic permission first; if missing, opens splash for permissions flow.
 // Focuses the coach instead if it's already open. Shared by the tray and the call prompt.
 async function openCoachWindowFromUser(opener: CoachOpener): Promise<void> {
-  if (global.networkState === 'reconnecting') return;
+  // The launch link opens the coach offline too, so a drop during its login doesn't lose the click
+  if (global.networkState === 'reconnecting' && opener !== 'web_app') return;
   if (isCoachWindowOpen()) {
     global.coachWindow!.focus();
     sendToOnboardingWindow('onboarding:coach-opened');
     return;
   }
   if (!(await isMicGrantedForCoach())) {
+    // Not when permissions read complete (the mic check itself failed): that splash closes at
+    // once and would come straight back here
+    if (opener === 'web_app' && !permissions.isPermissionsComplete()) openCoachAfterSplash = true;
     createSplashWindow();
     return;
   }
@@ -2856,18 +2889,31 @@ async function runPostSplashSteps(): Promise<boolean> {
   return shouldOpenOnboarding();
 }
 
-// `openCoach` (the permissions screen's "Launch Coach"): open the coach after the splash closes,
-// unless the onboarding tour is due, in which case the tour opens instead and leads to the coach
-// itself. Opening both put the tour and the coach on screen together.
-ipcMain.on('splash-login-success', async (_event: Electron.IpcMainEvent, opts?: { openCoach?: boolean }) => {
-  const openOnboarding = await runPostSplashSteps();
-  const openCoach = !openOnboarding && !!opts?.openCoach;
-  console.log('[MAIN] splash-login-success — profile:', global.authUser ? 'present' : 'missing', '| opening onboarding:', openOnboarding, '| opening coach:', openCoach);
+function openAfterSplash(source: string, state: Parameters<typeof resolveAfterSplash>[0]): void {
+  const target = resolveAfterSplash(state);
+  console.log(`[MAIN] ${source} — profile:`, global.authUser ? 'present' : 'missing', '| opening:', target ?? 'nothing');
+  if (target === 'onboarding') createOnboardingWindow();
+  else if (target) void openCoachWindowFromUser(target);
+}
 
-  const next = () => {
-    if (openOnboarding) createOnboardingWindow();
-    else if (openCoach) void openCoachWindowFromUser('other');
-  };
+// `openCoach` (the permissions screen's "Launch Coach") or a launch link that arrived signed out:
+// open the coach after the splash closes, unless the onboarding tour is due, in which case the
+// tour opens instead and leads to the coach itself.
+ipcMain.on('splash-login-success', async (_event: Electron.IpcMainEvent, opts?: { openCoach?: boolean }) => {
+  // Read before the await: the splash's 'closed' handler clears it.
+  const launchPending = openCoachAfterSplash;
+  // Also before it: closed by hand during the wait, the splash leaves the next step to this handler.
+  splashFinishHandled = !!splashWindowInstance;
+  const openOnboarding = await runPostSplashSteps();
+  if (!authManager.hasSession()) {
+    // Signed out during the wait (tray Log Out, expiry): the splash is the login window again
+    console.log('[MAIN] splash-login-success — session ended meanwhile, leaving the splash as is');
+    splashFinishHandled = false;
+    return;
+  }
+  // Or the link arrived during the wait
+  const openCoach = launchPending || openCoachAfterSplash;
+  const next = () => openAfterSplash('splash-login-success', { openOnboarding, launchPending: openCoach, launchCoachPressed: !!opts?.openCoach });
   if (splashWindowInstance && !splashWindowInstance.isDestroyed()) {
     splashFinishHandled = true;
     splashWindowInstance.once('closed', next);
@@ -2891,6 +2937,7 @@ ipcMain.on('tray-show-window', () => {
 // Handler for triggering logout from the tray menu — opens splash window with sign-out flag
 ipcMain.on('tray-logout', async () => {
   hideTrayMenu();
+  openCoachAfterSplash = false;
   // Must run before the session is torn down: once the refresh token is gone,
   // getAccessToken() returns null and the stop call can only 401. SAYSO-335.
   await stopAndPersistCueSession('tray-logout');
@@ -3196,7 +3243,7 @@ function createCallPromptWindow(): void {
   if (callPromptWindow && !callPromptWindow.isDestroyed()) return;
 
   const win = new BrowserWindow({
-    ...WindowManager.getCallPromptWindowConfig(),
+    ...WindowManager.getCallPromptWindowConfig(cacheStore.getValue('fontSize')),
     icon: getAssetPath('icon.icns'),
     webPreferences: getCoachWebPreferences(),
   });
@@ -3261,7 +3308,6 @@ function promoteCallPromptWindow(focus: boolean): void {
   win.setFocusable(true);
   win.setAlwaysOnTop(true);
   win.setSkipTaskbar(IS_WINDOWS);
-  WindowManager.adoptCoachWindowWidth(win);
   adoptCoachWindow(win);
   win.webContents.send('call-prompt:promoted');
 

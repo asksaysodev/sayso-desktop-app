@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { LuCheck, LuMic, LuLoader, LuHeadphones, LuX } from 'react-icons/lu';
 import { useNavigate } from 'react-router-dom';
 import * as SwitchPrimitives from '@radix-ui/react-switch';
+import { useAuth } from '@/context/AuthContext';
 import type { PermissionRequirements, PermissionsCheckResult, SystemAudioPermissionState } from '@/types/permissions';
 import './styles.css';
 
@@ -44,6 +45,13 @@ export default function Permissions() {
     const [deniedPopped, setDeniedPopped] = useState(false);
     const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const navigate = useNavigate();
+    const { user } = useAuth();
+
+    // The session can end while this screen is up
+    useEffect(() => {
+        if (!user) navigate('/login', { replace: true });
+    }, [user, navigate]);
+
     const needsScreen = requirements.screen;
     const relaunches = requirements.relaunchOnComplete;
     const liveAudio = requirements.systemAudio === 'audio-capture';

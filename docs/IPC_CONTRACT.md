@@ -114,7 +114,7 @@ not a target.
 | `close-onboarding-window` | send | |
 | `complete-onboarding` | send | |
 | `onboarding:set-status` | send | Records `'complete'`/`'dismissed'`. Main owns the API write so it survives the window closing. |
-| `splash-login-success` | send | |
+| `splash-login-success` | send | Closes the splash, then opens one of: the onboarding tour if due, the coach (`openCoach: true`, or a pending launch link, SAYSO-802), nothing. Decided in `electron/utils/coachLaunch.ts`. |
 | `open-playbook-window` | send | |
 | `close-playbook-window` | send | |
 | `get-playbook-window-state` | send | |

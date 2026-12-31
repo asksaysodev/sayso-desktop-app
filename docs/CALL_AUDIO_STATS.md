@@ -59,9 +59,10 @@ yet. So half of the sessions run with it, picked from the session id
 (`electron/audio/audioPriority.ts`). The same computer gets calls both ways, and
 `audio_priority` says which one each call was.
 
-- **Windows:** the mic and system audio capture threads. The echo cancellation
+- **Windows:** the mic and system audio capture threads, and the echo
+  cancellation worker on PCs with more than 2 logical cores. With 2 or fewer the
   worker stays at normal priority, so it doesn't take CPU time from the call
-  itself on a 2-core PC.
+  itself.
 - **macOS:** the echo cancellation worker. With echo cancellation off there is
   nothing to raise, so `audio_priority` is null and the call is in neither group.
 

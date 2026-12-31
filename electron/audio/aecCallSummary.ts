@@ -41,12 +41,14 @@ const FALLBACK_EVENTS = new Set([
   'aec_reference_missing',   // no system audio to cancel against (also normal before the prospect speaks)
   'aec_backlog_dropped',     // fell behind: frames skipped cancellation
   'aec_queue_full',          // worker stalled: delivered directly (Windows); packets lost (macOS)
+  'aec_degraded',            // echo lost mid-call, realigned or restarted (Windows watchdog)
 ]);
 
 /** Fallbacks that mean echo cancellation itself failed, rather than "nothing to cancel yet". Falling
  *  behind for a moment is not one: whether it cost mic audio is for callAudioStats.ts to say
- *  (SAYSO-737: 0.1 s of dropped reference raised the same warning as a third of a call lost). */
-const PROBLEM_EVENTS = new Set(['aec_failed', 'aec_engine_unavailable']);
+ *  (SAYSO-737: 0.1 s of dropped reference raised the same warning as a third of a call lost).
+ *  Losing the echo mid-call is one (aec_degraded, Windows watchdog). */
+const PROBLEM_EVENTS = new Set(['aec_failed', 'aec_engine_unavailable', 'aec_degraded']);
 
 export interface AecCallSummary {
   /** Switched on at any point in the call. */

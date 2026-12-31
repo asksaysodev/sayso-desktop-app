@@ -89,6 +89,44 @@
         filter 150ms ease;
 }
 
+/* Starting a call, from the idle bar or the call prompt (SAYSO-962): the Start
+   buttons leave, the bar grows right (CoachWindow.css), and the controls come in
+   from left to right as it does. The class is only there while this plays
+   (OPENING_MS in CoachToolbar.tsx). */
+.cw-bar--opening .cw-maps,
+.cw-bar--opening .cw-tool,
+.cw-bar--opening .cw-voice,
+.cw-bar--opening .cw-cta {
+    transition:
+        opacity 200ms ease var(--cw-in),
+        transform 260ms var(--cw-ease) var(--cw-in),
+        visibility 0s linear var(--cw-in);
+}
+
+.cw-bar--opening .cw-maps { --cw-in: 120ms; }
+.cw-bar--opening .cw-book { --cw-in: 160ms; }
+.cw-bar--opening .cw-ins { --cw-in: 200ms; }
+.cw-bar--opening .cw-voice { --cw-in: 250ms; }
+.cw-bar--opening .cw-cta { --cw-in: 300ms; }
+
+.cw-bar--opening .cw-leads {
+    transition: opacity 120ms ease, visibility 120ms;
+}
+
+/* Just took the call prompt's place: held hidden for a painted frame, so what
+   shows next has something to come in from. The handle and Close / Stop then
+   fade in while the prompt's own logo and × fade out in the same spots. */
+.cw-grip,
+.cw-bar--opening .cw-end {
+    transition: opacity 120ms ease;
+}
+
+.cw-bar.cw-bar--entering > * {
+    opacity: 0;
+    visibility: hidden;
+    transition: none;
+}
+
 /* The dots end 17 into the 24 box, so at 11 they end at 28, where the first gap starts */
 .cw-grip {
     left: calc(11 * var(--cw-u));
@@ -360,6 +398,15 @@
     width: calc(36 * var(--cw-u));
 }
 
+.cw-end__icon {
+    display: flex;
+    animation: cw-icon-in 140ms ease-out;
+}
+
+@keyframes cw-icon-in {
+    from { opacity: 0; transform: scale(0.6); }
+}
+
 .cw-bar .cw-end:disabled {
     cursor: default;
 }
@@ -409,7 +456,8 @@
 
 /* Before a call, and while saving: one group, with the inside gap everywhere */
 .cw-leads {
-    right: calc(44 * var(--cw-u) + var(--cw-i));
+    /* From the left, so they stay put while the bar's right edge moves */
+    left: calc(28 * var(--cw-u) + var(--cw-i));
     width: calc(370 * var(--cw-u) - 2 * var(--cw-i));
     display: flex;
     gap: var(--cw-i);
@@ -491,16 +539,25 @@
     pointer-events: none;
 }
 
+/* They come in from the left, moving the way the bar grows */
 .cw-bar--idle .cw-maps,
 .cw-bar--idle .cw-tool,
 .cw-bar--idle .cw-voice,
+.cw-bar--idle .cw-cta,
 .cw-bar--saving .cw-maps,
 .cw-bar--saving .cw-tool,
-.cw-bar--saving .cw-voice {
-    transform: translateX(calc(-14 * var(--cw-u))) scale(0.9);
+.cw-bar--saving .cw-voice,
+.cw-bar--saving .cw-cta,
+.cw-bar--entering .cw-maps,
+.cw-bar--entering .cw-tool,
+.cw-bar--entering .cw-voice,
+.cw-bar--entering .cw-cta {
+    transform: translateX(calc(-8 * var(--cw-u)));
 }
 
 @media (prefers-reduced-motion: reduce) {
+    .cw-bar--opening .cw-maps, .cw-bar--opening .cw-tool, .cw-bar--opening .cw-voice,
+    .cw-bar--opening .cw-leads, .cw-bar--opening .cw-cta, .cw-bar--opening .cw-end, .cw-grip,
     .cw-maps, .cw-tool, .cw-voice, .cw-leads, .cw-cta, .cw-end,
     .cw-bar .cw-leads button, .cw-bar.cw-bar--saving .cw-leads button, .cw-leads__status {
         transition: none;
@@ -509,6 +566,7 @@
     .cw-wave--loading .cw-wave__mid .cw-wave__you,
     .cw-wave--ready .cw-wave__you,
     .cw-bar--twinkle .cw-ins svg,
+    .cw-end__icon,
     .cw-leads__status > span {
         animation: none;
     }

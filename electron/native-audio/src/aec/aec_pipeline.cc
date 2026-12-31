@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <system_error>
@@ -33,9 +34,12 @@ constexpr double kErrorClampSamples = AecPipeline::kProcessRate * 30 / 1000.0;  
 // off over about this many seconds, within +/-1000 ppm (real clocks differ by
 // tens of ppm). Slow on purpose: drift is a near-constant offset, and a fast
 // correction would follow packet jitter and make the reference waver, which
-// blurs the engine's echo model. At 100 ppm the residual error is ~2 ms, well
-// within the engine's own delay tracking.
+// blurs the engine's echo model. The steady drift is learned as well (below),
+// so no lasting error is left.
 constexpr double kDriftCorrectionSeconds = 20.0;
+// The steady drift itself is learned over about this long (4x the correction
+// time: settles without overshoot).
+constexpr double kDriftLearnSeconds = 80.0;
 constexpr double kMaxRatioTrim = 1e-3;
 constexpr double kTrimDeadbandSamples = AecPipeline::kProcessRate * 1.5 / 1000.0;  // 1.5 ms
 // An error larger than this (a slip trimming would take too long to absorb)
@@ -66,6 +70,9 @@ constexpr int64_t kMaxGapFillSamples = AecPipeline::kProcessRate * 2;
 // missing part is treated as silence. Covers loopback packet jitter; system
 // audio that is not playing anything may send no packets at all.
 constexpr uint64_t kReferenceWaitTicks = 25 * 10000;  // 25 ms
+// The most the watchdog's realignments may move the reference in total, either
+// way (as far as it searches for the echo ahead of its reference).
+constexpr int64_t kMaxReferenceBiasSamples = AecPipeline::kProcessRate / 10;  // 100 ms
 // System audio counts as quiet (nothing to wait for) once no packet has
 // arrived for this long; it delivers a packet about every 10 ms while playing.
 constexpr uint64_t kReferenceIdleTicks = 40 * 10000;  // 40 ms
@@ -87,6 +94,7 @@ constexpr uint64_t kClockJumpMinIntervalTicks = 5 * 10000000ull;  // 5 s
 constexpr int kClockJumpConfirmPackets = 20;
 constexpr int64_t kClockJumpToleranceTicks = 1000000;  // 100 ms
 constexpr uint64_t kStatsIntervalTicks = 60ull * 10000000ull;  // 60 s
+constexpr uint64_t kMicGapReportIntervalTicks = 10ull * 10000000ull;  // 10 s
 
 std::string Fmt(const char* format, ...) {
   char buf[512];
@@ -180,6 +188,7 @@ void AecPipeline::Start() {
   }
   haveOrigin_ = false;
   captureSkew_ = 0;
+  referenceBias_ = 0;
   engine_.reset();
   engineUnavailable_ = false;
   engineFailed_ = false;
@@ -196,6 +205,9 @@ void AecPipeline::Start() {
   processSumUs_ = processMaxUs_ = 0;
   periodLevels_ = Levels();
   sessionLevels_ = Levels();
+  watchdog_.Reset();
+  micGaps_ = lastMicGapReportHost_ = 0;
+  micGapSamples_ = 0;
   lastStatsHost_ = now_();
 
   // Opened before the worker exists: from then on only the worker touches it.
@@ -336,6 +348,9 @@ void AecPipeline::EndStream(AecPath path, uint64_t streamId) {
 // ── Worker ────────────────────────────────────────────────────────────────
 
 void AecPipeline::WorkerMain() {
+  if (workerHook_) {
+    emit_("aec_worker_priority " + workerHook_());
+  }
   uint64_t lastPass = awakeNow_();
   for (;;) {
     {
@@ -352,12 +367,14 @@ void AecPipeline::WorkerMain() {
     ProcessFrames();
     UpdateRouting();
     ReportDeliveryTrouble();
+    ReportMicGaps(false);
     const uint64_t now = now_();
     if (now - lastStatsHost_ >= kStatsIntervalTicks) {
       lastStatsHost_ = now;
       EmitStats("aec_stats");
     }
   }
+  ReportMicGaps(true);
   EmitStats("aec_stopped");
 #ifdef SAYSO_AEC_DIAG_RECORDING
   if (recorder_.IsOpen()) {
@@ -447,6 +464,8 @@ void AecPipeline::BeginTrack(Track& track, const PacketMeta& meta) {
   track.resampler = std::make_unique<Resampler>(meta.sampleRate, kProcessRate, &track == &renderTrack_);
   emit_(Fmt("aec_stream_started path=%s stream=%llu rate=%.0f", name, static_cast<unsigned long long>(meta.streamId),
             meta.sampleRate));
+  watchdog_.ForgetEchoPosition();  // a new device: its echo can sit anywhere
+  referenceBias_ = 0;              // and the old correction no longer applies
   RequestReset(std::string(name) + "_stream_changed");
 }
 
@@ -551,7 +570,9 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
     // it lines up with the mic as heard rather than with raw QPC.
     double measured = static_cast<double>(TimelineIndex(placeAt)) - firstOutput;
     if (!isCapture) {
-      measured -= captureSkew_;
+      // Plus any correction the watchdog measured (where the echo really is),
+      // so the timing logic below keeps it instead of undoing it.
+      measured += static_cast<double>(referenceBias_) - captureSkew_;
     }
     if (!track.placed) {
       track.offset = static_cast<int64_t>(std::llround(measured));
@@ -576,6 +597,21 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
         // Not a break: place them where they belong; the gap becomes silence
         // and the engine keeps what it has learned.
         track.offset += static_cast<int64_t>(std::llround(deviation));
+      } else if (isCapture && deviation > gapThreshold && !broke) {
+        // The mic lost audio (a device overrun, typically while the system is
+        // busy): its packets now arrive stamped later than their count says.
+        // The mic itself is never shifted, so the reference has to move with
+        // it, at once. Worked off through the smoothed error instead, this
+        // took seconds per 20 ms, and the echo sat misaligned (or ahead of its
+        // reference, where it cannot be cancelled) for the rest of the call.
+        const int64_t step = static_cast<int64_t>(std::llround(deviation));
+        track.errEma += static_cast<double>(step);
+        captureSkew_ = track.errEma;
+        ShiftReference(-step);
+        track.resyncs++;
+        micGaps_++;
+        micGapSamples_ += step;
+        ReportMicGaps(false);
       } else if (broke) {
         // Far off its own trend: the stream broke (lost audio, device
         // hiccup). Re-place it, and start the engine over.
@@ -608,8 +644,20 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
           // them itself, and trimming on them would only follow jitter.
           const double excess = std::copysign(std::max(std::fabs(track.errEma) - kTrimDeadbandSamples, 0.0),
                                               track.errEma);
-          track.resampler->SetRatioTrim(
-              std::clamp(-excess / (kDriftCorrectionSeconds * kProcessRate), -kMaxRatioTrim, kMaxRatioTrim));
+          // A trim in proportion to the error alone leaves a lasting error
+          // while the clocks drift (drift x 20 s: 2 ms at 100 ppm, 6 ms at
+          // 300 ppm, enough to put the echo ahead of its reference), so the
+          // steady drift is also learned, slowly, and trimmed on its own. It
+          // learns from the whole error, deadband included: jitter averages
+          // out over this long, and an echo right at its reference (some
+          // laptops) is lost to as little as 1-2 ms on the wrong side.
+          const double packetSeconds = static_cast<double>(meta.frames) / meta.sampleRate;
+          track.driftTrim = std::clamp(
+              track.driftTrim -
+                  track.errEma / (kDriftCorrectionSeconds * kDriftLearnSeconds * kProcessRate) * packetSeconds,
+              -kMaxRatioTrim, kMaxRatioTrim);
+          track.resampler->SetRatioTrim(std::clamp(
+              -excess / (kDriftCorrectionSeconds * kProcessRate) + track.driftTrim, -kMaxRatioTrim, kMaxRatioTrim));
         }
       }
     }
@@ -626,6 +674,34 @@ void AecPipeline::HandleData(Track& track, const PacketMeta& meta) {
       captureArrivals_.pop_back();
     }
     captureArrivals_.emplace_back(end, meta.arrivalHost);
+  }
+}
+
+// The first gap is reported at once, then at most one line per interval with
+// the gaps since the last: a slow PC can lose mic audio several times a second.
+void AecPipeline::ReportMicGaps(bool sessionEnd) {
+  if (micGaps_ == 0) {
+    return;
+  }
+  const uint64_t now = now_();
+  if (!sessionEnd && lastMicGapReportHost_ != 0 && now - lastMicGapReportHost_ < kMicGapReportIntervalTicks) {
+    return;
+  }
+  lastMicGapReportHost_ = now;
+  emit_(Fmt("aec_resynced path=mic reason=mic_gap shift_ms=%.1f gaps=%llu",
+            static_cast<double>(micGapSamples_) * 1000.0 / kProcessRate, static_cast<unsigned long long>(micGaps_)));
+  micGaps_ = 0;
+  micGapSamples_ = 0;
+}
+
+// Moves the reference on the mic's timeline by `samples` (negative = earlier),
+// including what already waits in its FIFO, with its timing error unchanged.
+// For a change in where the mic itself is placed, or a measured misalignment.
+void AecPipeline::ShiftReference(int64_t samples) {
+  Track& ref = renderTrack_;
+  ref.offset += samples;
+  if (ref.fifoStarted) {
+    ref.fifoStart += samples;
   }
 }
 
@@ -683,6 +759,7 @@ void AecPipeline::ApplyPendingReset() {
     std::string failReason;
     engine_ = CreateAecEngine(kProcessRate, &failReason);
     if (engine_) {
+      watchdog_.OnEngineStarted();
       emit_(Fmt("aec_engine_ready engine=%s reason=%s", engine_->Name(), pendingReset_.c_str()));
     } else {
       engineUnavailable_ = true;
@@ -717,7 +794,13 @@ void AecPipeline::ProcessFrames() {
       const int64_t refEnd = ref.fifoStarted ? ref.fifoStart + static_cast<int64_t>(ref.fifo.size()) : INT64_MIN;
       const bool referenceFlowing = now < renderLastArrival_ + kReferenceIdleTicks;
       if (refEnd < frameEnd && referenceFlowing) {
-        if (now < frameEndHost + kReferenceWaitTicks) {
+        // A reference moved earlier by the watchdog (the echo was found ahead
+        // of it) comes from that much later system audio: wait that much more.
+        const uint64_t biasWait =
+            referenceBias_ < 0
+                ? static_cast<uint64_t>(static_cast<double>(-referenceBias_) * kHostTicksPerSecond / kProcessRate)
+                : 0;
+        if (now < frameEndHost + kReferenceWaitTicks + biasWait) {
           return;
         }
         referenceLateFrames_++;  // gave up waiting while audio was playing
@@ -831,6 +914,33 @@ void AecPipeline::ProcessFrames() {
     // prospect pauses and the reference goes idle. Switched off: the original
     // bytes, exactly as captured.
     DeliverFrame(out, out == cleanFrame_.data(), enabled_.load(std::memory_order_acquire), frameStart);
+    // Watch the result. An engine that lost the echo with no stream or device
+    // change (a timing step that put the reference after its echo, a filter
+    // stuck after a stall) would otherwise stay that way for the whole call.
+    if (engine_ && ref.active) {
+      const EchoWatchdog::Decision w =
+          watchdog_.OnFrame(renderFrame_.data(), captureFrame_.data(), out, kFrameSamples, out == cleanFrame_.data());
+      for (const std::string& e : w.events) {
+        emit_(e);
+      }
+      if (w.kind == EchoWatchdog::Decision::kRealign &&
+          std::llabs(referenceBias_ + w.shiftSamples) > kMaxReferenceBiasSamples) {
+        // Realignments that add up past this are not following a real timing
+        // step (and each ms earlier is a ms of mic latency): start over from
+        // the timestamps instead.
+        ShiftReference(-referenceBias_);
+        emit_(Fmt("aec_realign_limited bias_ms=%.1f", static_cast<double>(referenceBias_ + w.shiftSamples) *
+                                                          1000.0 / kProcessRate));
+        referenceBias_ = 0;
+        RequestReset("echo_degraded");
+      } else if (w.kind == EchoWatchdog::Decision::kRealign) {
+        referenceBias_ += w.shiftSamples;
+        ShiftReference(w.shiftSamples);
+        RequestReset("echo_realigned");
+      } else if (w.kind == EchoWatchdog::Decision::kRestart) {
+        RequestReset("echo_degraded");
+      }
+    }
     if (engine_ && aecFrames_ % 100 == 1) {
       EngineStats es;
       if (engine_->GetStats(&es)) delayState_.store(es.delayMs, std::memory_order_release);
@@ -1026,7 +1136,14 @@ void AecPipeline::EmitStats(const char* kind) {
       static_cast<unsigned long long>(processMaxUs_), enabled_.load() ? 1 : 0, activeState_.load() ? 1 : 0,
       static_cast<unsigned long long>(routeFallbacks_.load()),
       static_cast<unsigned long long>(uncoveredSamples_ * 1000 / kProcessRate),
-      static_cast<double>(workerStallMaxTicks_) / 10000.0);
+      static_cast<double>(workerStallMaxTicks_) / 10000.0) +
+      // The watchdog (aec_degraded / aec_recovered): echo lost mid-call and
+      // what was done about it, for this session.
+      Fmt(" echo_degraded=%llu echo_realigned=%llu echo_restarts=%llu echo_recovered=%llu",
+          static_cast<unsigned long long>(watchdog_.detections()),
+          static_cast<unsigned long long>(watchdog_.realignments()),
+          static_cast<unsigned long long>(watchdog_.restarts()),
+          static_cast<unsigned long long>(watchdog_.recoveries()));
   periodLevels_ = Levels();
 
   emit_(Fmt("%s mode=%s capture_frames=%llu aec_frames=%llu passthrough_frames=%llu ref_missing_ms=%llu "
