@@ -33,6 +33,7 @@ import { enforceApplicationsFolderLocation, isOutsideApplicationsFolder } from '
 import { enforceMinimumMacOSVersion } from './utils/osVersion';
 import { applyLaunchAtLoginDefault, migrateLegacyWindowsLoginItem, setLaunchAtLoginByUser } from './utils/launchAtLogin';
 import { getAssetPath } from './utils/assetPath';
+import { isGpuSafeMode, markGpuCrashReported, readGpuCrashMarker, recordGpuCrash, shouldRecordGpuCrash, shouldReportGpuCrash } from './utils/gpuCrashMarker';
 import { trayIconFileName, EMBEDDED_TRAY_ICONS, resolveTrayIcon, createOncePerKey } from './utils/trayIcon';
 import type { UpdateState } from './shared/update';
 import { AuthManager } from './auth/AuthManager';
@@ -61,6 +62,7 @@ Sentry.setTag('arm64_translation', String(app.runningUnderARM64Translation));
 // packaged builds. A getter keeps the DRY win without the ordering dependency.
 const backendBaseUrl = () => process.env.VITE_BACKEND_BASE_URL || 'http://localhost:4000';
 const pkg = require('../package.json') as {
+  version: string;
   build_env?: string;
   app_id?: string;
   build?: { appId?: string };
@@ -98,6 +100,12 @@ if (IS_STAGING) {
   app.setName('Sayso');
   app.setPath('userData', path.join(app.getPath('appData'), 'sayso-app'));
 }
+
+// A GPU crash on this version puts the next launches in safe GPU mode (SAYSO-568).
+// Must stay below the userData block above, which decides where the marker lives.
+const gpuCrashMarker = IS_WINDOWS ? readGpuCrashMarker(app.getPath('userData')) : null;
+const gpuSafeMode = isGpuSafeMode(gpuCrashMarker, pkg.version);
+Sentry.setTag('gpu_safe_mode', String(gpuSafeMode));
 
 // ─── Windows app identity (AppUserModelId) ───────────────────────────────────
 // Windows keys three things off the AUMID: taskbar grouping, toast notification
@@ -1774,10 +1782,34 @@ app.commandLine.appendSwitch('disable-web-security');
 // UI. Gated on IS_WINDOWS: an x64 Mac build under Rosetta also reports true.
 if (IS_WINDOWS && app.runningUnderARM64Translation) app.disableHardwareAcceleration();
 
+// Safe GPU mode, any Windows machine: the marker is only ever read there.
+if (gpuSafeMode) {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('disable-gpu-compositing');
+}
+
+// Windows doesn't emit 'before-quit' on shutdown, restart or logoff, only this per-window
+// event, so isAppQuitting alone misses them.
+let isWindowsSessionEnding = false;
+if (IS_WINDOWS) {
+  app.on('browser-window-created', (_event, window) => {
+    window.on('session-end', () => { isWindowsSessionEnding = true; });
+  });
+}
+
 // Sentry's ChildProcess integration only breadcrumbs a GPU 'crashed'/'oom' exit;
 // report it so the fallback cycle before a fatal GPU teardown is visible.
 app.on('child-process-gone', (_event, details) => {
   if (details.type !== 'GPU' || details.reason === 'clean-exit') return;
+  // First, and synchronous: if the next crash is the fatal one, the Sentry event below
+  // never leaves the machine.
+  if (shouldRecordGpuCrash(details, { isWindows: IS_WINDOWS, isShuttingDown: isAppQuitting || isWindowsSessionEnding })) {
+    recordGpuCrash(app.getPath('userData'), {
+      reason: details.reason,
+      exitCode: details.exitCode,
+      appVersion: pkg.version,
+    });
+  }
   Sentry.captureMessage(`GPU process gone: ${details.reason}`, {
     level: 'warning',
     tags: { 'gpu.exit_reason': details.reason },
@@ -1805,6 +1837,18 @@ if (require('electron-squirrel-startup')) {
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
+}
+
+// Marked as reported only once the event is flushed: if this launch dies first, the next
+// one sends it again. A repeat is better than losing it. The flush waits for whenReady
+// because Sentry's transport can't send earlier.
+if (shouldReportGpuCrash(gpuCrashMarker, gotSingleInstanceLock)) {
+  const { reported: _reported, ...crash } = gpuCrashMarker;
+  Sentry.captureMessage('GPU crash in previous run', { level: 'warning', extra: crash });
+  app.whenReady()
+    .then(() => Sentry.flush(10_000))
+    .then(flushed => { if (flushed) markGpuCrashReported(app.getPath('userData'), gpuCrashMarker); })
+    .catch(err => console.warn('[GPU] Could not confirm the crash report:', err));
 }
 
 // Prefer Electron's packaging flag to detect development vs production
